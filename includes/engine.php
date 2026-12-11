@@ -575,7 +575,7 @@ function devdredi_get_current_page_title() {
         $title = get_bloginfo('name');
     }
     
-    return esc_html($title);
+    return (string) $title; // escaped once, where it is printed
 }
 
 function devdredi_get_visitor_key() {
@@ -599,6 +599,7 @@ function devdredi_allowed_redirect_hosts() {
     };
     foreach (array_filter(array_map('trim', explode("\n", (string) devdredi_get_setting('links_list', '')))) as $l) { $add($l); }
     $add(devdredi_get_setting('fallback_url', ''));
+    $add(devdredi_get_setting('transit_domain', '')); // a transit rule sends visitors there: its redirects count too
     foreach (devdredi_get_custom_domains() as $d) { $add($d); }
     return $hosts;
 }
@@ -626,8 +627,9 @@ function devdredi_handle_fallback() {
                 return;
             }
 
+            unset($GLOBALS['devdredi_read_failed']);
             $bc = (int) devdredi_get_setting('user_bypass_count', 0);
-            devdredi_update_setting('user_bypass_count', $bc + 1);
+            if (empty($GLOBALS['devdredi_read_failed'])) { devdredi_update_setting('user_bypass_count', $bc + 1); } // a failed read must not write 1 over the counter
             devdredi_bump_daily(array('byp' => 1));
 
             $GLOBALS['devdredi_redirecting'] = true;
@@ -765,7 +767,26 @@ function devdredi_referrer_utm_entry()
 /** True when the request matches one of the URLs picked under URLs To Redirect (selected_links_list). */
 function devdredi_selected_links_match($current_full_url, $current_path, $current_host)
 {
+    $norm      = function ($u) { return untrailingslashit((string) preg_replace('~^https?://(www\.)?~i', '', strtolower(trim((string) $u)))); };
+    $home_norm = $norm(home_url('/'));
+    $home_path = trim((string) wp_parse_url(home_url('/'), PHP_URL_PATH), '/');
     foreach (array_filter(array_map('trim', explode("\n", (string) devdredi_get_setting('selected_links_list', '')))) as $item) {
+        // The matcher reads an address ending in "/" as "this and everything below". For the homepage that is the
+        // whole site: picking only the homepage also redirected the checkout. The homepage matches the homepage.
+        // (The homepage as a full address, as "/", or as the site's own path such as "/shop/".)
+        $is_home = preg_match('~^(?:https?://[^/?#]+)?/?$~i', $item) || $norm($item) === $home_norm || ('/' === substr($item, 0, 1) && trim(strtolower($item), '/') === strtolower($home_path));
+        if ($is_home) {
+            // The address must be the home path itself (not /page/2/ of a paginated front page), and WordPress must
+            // call the request the front page (/?s=boots is not it). Before the main query has run, the address
+            // decides alone: the home path, without a query.
+            $front = (trim((string) (wp_parse_url((string) $current_full_url, PHP_URL_PATH) ?: strtok((string) $current_path, '?')), '/') === $home_path)
+                && (did_action('wp')
+                    ? (is_front_page() && (int) get_query_var('paged') < 2 && (int) get_query_var('page') < 2)
+                    : ('' === (string) wp_parse_url((string) $current_full_url, PHP_URL_QUERY)));
+            if (!$front) {
+                continue;
+            }
+        }
         if (devdredi_check_url_match($item, $current_full_url, $current_path, $current_host)) {
             return true;
         }
@@ -1048,6 +1069,8 @@ add_action('template_redirect', function(){
         return;
     }
     $GLOBALS['devdredi_rule'] = $selected_rule;
+    // Groups captured while another rule's patterns were tried must not fill this rule's $1..$9.
+    unset($GLOBALS['devdredi_pattern_groups']);
 
     $what_to_redirect = devdredi_get_setting('what_to_redirect', 'entire_website');
     $current_path = sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
@@ -1136,8 +1159,9 @@ add_action('template_redirect', function(){
         $visitor_id = hash('sha256', $visitor_key . "\n" . (string) $user_agent);
     }
 
+    unset($GLOBALS['devdredi_read_failed']);
     $vc = (int) devdredi_get_setting('visitor_count', 0) + 1;
-    devdredi_update_setting('visitor_count', $vc);
+    if (empty($GLOBALS['devdredi_read_failed'])) { devdredi_update_setting('visitor_count', $vc); } // a failed read must not write 1 over the counter
 
     $open_on_every = max(1, (int) devdredi_get_setting('open_on_every', 1));
     if ($run_once === 'never') {
@@ -1164,8 +1188,9 @@ add_action('template_redirect', function(){
         $map      = is_array($map) ? $map : array();
         $eligible = isset($map[$visitor_hash]) ? (int) $map[$visitor_hash] : false;
         if ($eligible === false) {
+            unset($GLOBALS['devdredi_read_failed']);
             $unique_counter = (int) devdredi_get_setting('unique_visitor_count', 0) + 1;
-            devdredi_update_setting('unique_visitor_count', $unique_counter);
+            if (empty($GLOBALS['devdredi_read_failed'])) { devdredi_update_setting('unique_visitor_count', $unique_counter); }
             $eligible = ($unique_counter % $open_on_every === 0) ? 1 : 0;
             if (count($map) >= 2000) {
                 $map = array_slice($map, -1000, null, true); // keep the newest half
@@ -1433,8 +1458,9 @@ add_action('template_redirect', function(){
             devdredi_record_last_redirect($visitor_id);
         }
 
+        unset($GLOBALS['devdredi_read_failed']);
         $rc = (int) devdredi_get_setting('user_redirects_count', 0);
-        devdredi_update_setting('user_redirects_count', $rc + 1);
+        if (empty($GLOBALS['devdredi_read_failed'])) { devdredi_update_setting('user_redirects_count', $rc + 1); }
 
         // Per-dimension + device counts. The JS pixel handler does this for JS redirects; mirror it
         // here so server-side 301/302/307/308/meta redirects feed the same breakdowns. ("found" mode
@@ -1453,8 +1479,9 @@ add_action('template_redirect', function(){
         $daily_dev = '';
         if (function_exists('devdredi_device_type')) {
             $dtype = devdredi_device_type();
+            unset($GLOBALS['devdredi_read_failed']);
             $dc = (int) devdredi_get_setting('device_count_' . $dtype, 0);
-            devdredi_update_setting('device_count_' . $dtype, $dc + 1);
+            if (empty($GLOBALS['devdredi_read_failed'])) { devdredi_update_setting('device_count_' . $dtype, $dc + 1); }
             $daily_dev = ($dtype === 'mobile') ? 'dm' : (($dtype === 'tablet') ? 'dt' : 'dd');
         }
         $daily_inc = array('red' => 1);
@@ -1596,7 +1623,7 @@ add_action('template_redirect', function(){
                             if (!m || !m.url) { if (win) { try { win.close(); } catch (_) {} } return; }
                             countHit(m.url, m.frag);
                             <?php if ($open_mode === 'new_tab'): ?>
-                            try { if (win) { win.location = m.url; } else { window.open(m.url, '_blank'); } } catch (_) {}
+                            try { if (win) { win.location = m.url; } else { window.open(m.url, '_blank', 'noopener'); } } catch (_) {}
                             <?php else: ?>
                             location.assign(m.url);
                             <?php endif; ?>
@@ -1608,7 +1635,7 @@ add_action('template_redirect', function(){
                                     var d = <?php echo esc_js($after_click_js); ?>;
                                     // Open the tab synchronously in the gesture (pop-up blockers reject a
                                     // delayed window.open); navigate it once the after-click delay elapses.
-                                    if (d > 0) { var w = window.open('about:blank', '_blank'); setTimeout(function () { go(w); }, d); } else { go(); }
+                                    if (d > 0) { var w = window.open('about:blank', '_blank'); try { if (w) { w.opener = null; } } catch (_) {} setTimeout(function () { if (!w || w.closed) { return; } go(w); }, d); } else { go(); }
                                 }, { once: true, capture: true });
                                 <?php else: ?>
                                 go();
@@ -1750,7 +1777,9 @@ add_action('template_redirect', function(){
                             var currentUrl = <?php echo wp_json_encode($current_full_url); ?>;
                             var afterDelay = <?php echo esc_js($after_click_js); ?>;
 
-                            function handleFirstClick(e) {
+                            // Counted at the moment the destination is opened, never at the click: with an after-click
+                                // delay the visitor can leave this page first, and then no redirect happened.
+                                function countHit() {
                                 <?php if (!$protected): ?>
                                 try {
                                     var payload = btoa(unescape(encodeURIComponent(JSON.stringify({
@@ -1766,17 +1795,22 @@ add_action('template_redirect', function(){
                                     if (!(navigator.sendBeacon && navigator.sendBeacon(_b))) { new Image().src = _b; }
                                 } catch (_) {}
                                 <?php endif; ?>
+                                }
 
+                            function handleFirstClick(e) {
                                 // Open the new tab synchronously inside the click gesture. A
                                 // window.open() fired later from setTimeout counts as an unsolicited
                                 // pop-up and gets blocked; with an after-click delay we open about:blank
                                 // now and navigate it once the delay elapses.
                                 var win = (afterDelay > 0) ? window.open('about:blank', '_blank') : null;
+                                try { if (win) { win.opener = null; } } catch (_) {} // the destination gets no handle on this page
 
                             function doOpen() {
+                                if (afterDelay > 0 && (!win || win.closed)) { return; } // the blank tab was blocked, or closed before the delay ran out: nothing opens, nothing is counted
+                                countHit();
                                 try {
                                     if (win) { win.location = targetUrl; }
-                                    else { window.open(targetUrl, '_blank'); }
+                                    else { window.open(targetUrl, '_blank', 'noopener'); }
                                 } catch (_) {}
                                 }
 

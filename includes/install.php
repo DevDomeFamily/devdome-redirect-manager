@@ -20,7 +20,7 @@ function devdredi_activate($network_wide = false)
     $charset_collate = $wpdb->get_charset_collate();
 
     $sql = "CREATE TABLE IF NOT EXISTS $table_name (
-        id mediumint(9) NOT NULL AUTO_INCREMENT,
+        id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
         setting_name varchar(191) NOT NULL,
         setting_value longtext NOT NULL,
         PRIMARY KEY  (id),
@@ -99,6 +99,31 @@ function devdredi_activate($network_wide = false)
     // the rotation counters, the rules-migration guards and the version marker, needlessly resetting
     // visitor rotation and re-running migrations. Full removal happens only on delete (uninstall.php).
     wp_cache_flush();
+}
+
+/**
+ * The settings table's id used to be a signed MEDIUMINT (8,388,607 values). The counters are written with
+ * INSERT ... ON DUPLICATE KEY UPDATE, and InnoDB uses up an id on every such write even when it only updates a
+ * row, so a busy site could run out of ids and then fail to store a new rule or a new daily limit. Existing
+ * tables are widened once (the CREATE above uses IF NOT EXISTS, so dbDelta never changes a column).
+ * Returns true when the column is wide, false when the table is missing or the database refused the change.
+ */
+function devdredi_settings_widen_id()
+{
+    global $wpdb;
+    $table = $wpdb->prefix . 'devdredi_settings';
+    // phpcs:disable WordPress.DB, PluginCheck.Security.DirectDB -- one-time schema change of the plugin's own table; $table comes from $wpdb->prefix, no request data.
+    $type = (string) $wpdb->get_var("SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" . esc_sql($table) . "' AND COLUMN_NAME = 'id'");
+    if ($type === '') {
+        // phpcs:enable WordPress.DB, PluginCheck.Security.DirectDB
+        return false;
+    }
+    if (strtolower($type) !== 'bigint') {
+        $wpdb->query("ALTER TABLE `" . esc_sql($table) . "` MODIFY id bigint(20) unsigned NOT NULL AUTO_INCREMENT");
+        $type = (string) $wpdb->get_var("SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" . esc_sql($table) . "' AND COLUMN_NAME = 'id'");
+    }
+    // phpcs:enable WordPress.DB, PluginCheck.Security.DirectDB
+    return strtolower($type) === 'bigint';
 }
 
 function devdredi_deactivate()

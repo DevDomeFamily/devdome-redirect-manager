@@ -410,6 +410,8 @@ add_action('wp_ajax_devdredi_import_csv', function () {
         $ok = devdredi_ability_ws($rid, 'redirect_source', 'provided') && $ok;
         $ok = devdredi_ability_ws($rid, 'links_list', $row['destination'] !== '' ? esc_url_raw($row['destination']) : '') && $ok;
         $ok = devdredi_ability_ws($rid, 'redirect_type', $row['method']) && $ok;
+        // Every visit, like the engine's default: without the row the form shows "Once per visitor" and saves it.
+        $ok = devdredi_ability_ws($rid, 'run_once', 'never') && $ok;
         if (!$ok) { $GLOBALS['devdredi_write_failed'] = true; break; }
     }
     $saved = empty($GLOBALS['devdredi_write_failed']) && devdredi_save_rules($rules);
@@ -1144,6 +1146,10 @@ function devdredi_settings_page()
         $transit_domain = preg_replace('#^www\.#i', '', $transit_domain);
         $transit_domain = preg_replace('~[/?\#].*$~', '', $transit_domain);
         if ($transit_domain !== '' && !preg_match('/^([a-z0-9](-?[a-z0-9])*\.)+[a-z]{2,}$/', $transit_domain)) {
+            $transit_domain = '';
+        }
+        // The site's own domain as the transit domain sends every visitor back to the same address, without end.
+        if ($transit_domain !== '' && $transit_domain === preg_replace('#^www\.#i', '', strtolower((string) wp_parse_url(home_url(), PHP_URL_HOST)))) {
             $transit_domain = '';
         }
         devdredi_update_setting('transit_domain', $transit_domain);

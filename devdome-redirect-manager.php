@@ -3,7 +3,7 @@
 Plugin Name: DevDome Redirect Manager
 Plugin URI: https://devdome.com/wp-plugins/redirect-manager/
 Description: Manage redirects and rotate outgoing links with geo, device and schedule targeting. Part of the DevDome suite.
-Version: 1.5.10
+Version: 1.6.0
 Author: DevDome
 Author URI: https://devdome.com
 Requires at least: 5.6
@@ -23,7 +23,7 @@ if (file_exists(__DIR__ . '/wporg-build.php')) {
     require __DIR__ . '/wporg-build.php';
 }
 
-define('DEVDREDI_VERSION', '1.5.10');
+define('DEVDREDI_VERSION', '1.6.0');
 define('DEVDREDI_DIR', plugin_dir_path(__FILE__));
 define('DEVDREDI_URL', plugin_dir_url(__FILE__));
 
@@ -171,6 +171,16 @@ function devdredi_check_version()
         if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like(devdredi_pass_table()))) === devdredi_pass_table()) {
             update_option('devdredi_passes_db', '1');
             delete_transient('devdredi_passes_wait');
+        }
+    }
+
+    // The settings table's id column is widened once (see devdredi_settings_widen_id). Own marker, like the
+    // passes table above; a database that refuses the change is asked once an hour, not on every request.
+    if (get_option('devdredi_settings_id_big') !== '1' && !get_transient('devdredi_settings_id_wait')) {
+        set_transient('devdredi_settings_id_wait', 1, HOUR_IN_SECONDS);
+        if (devdredi_settings_widen_id()) {
+            update_option('devdredi_settings_id_big', '1');
+            delete_transient('devdredi_settings_id_wait');
         }
     }
 }

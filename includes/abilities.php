@@ -457,7 +457,22 @@ function devdredi_ability_apply_spec($rid, $spec, $all)
             }
             $ws('referrer_list', implode("\n", $list));
         } elseif ($what_now === 'custom_urls') {
-            $norm = function_exists('devdredi_normalize_path') ? array_filter(array_map('devdredi_normalize_path', $from)) : $from;
+            // Pattern items (^regex, * wildcard) are kept as typed when they compile, like the screen does; only a plain
+            // entry is normalised (the normaliser put a "/" in front of "^/a/(\d+)$", which made it a plain path).
+            $norm = array();
+            foreach ($from as $item) {
+                if (function_exists('devdredi_pattern_kind') && devdredi_pattern_kind($item) !== 'plain') {
+                    if (!devdredi_pattern_valid($item) || preg_match('/\s/', $item)) {
+                        return new WP_Error('devdredi_bad_input', __('from holds a pattern that is not valid: a ^ entry must be a regular expression that compiles, and a pattern has no spaces.', 'devdome-redirect-manager'));
+                    }
+                    $norm[] = $item;
+                    continue;
+                }
+                $plain = function_exists('devdredi_normalize_path') ? devdredi_normalize_path($item) : $item;
+                if ($plain !== '') {
+                    $norm[] = $plain;
+                }
+            }
             $ws('custom_links_list', implode("\n", array_unique($norm)));
         } elseif ($what_now === 'selected_existing') {
             $ws('selected_links_list', implode("\n", array_unique($from)));
@@ -527,11 +542,12 @@ function devdredi_ability_apply_spec($rid, $spec, $all)
                 $to[] = $u;
             }
         }
-        if ($dm_now === 'provided' && !$to) {
+        // 410 Gone has no destination (the schema says so): only a redirecting method needs one.
+        if ($dm_now === 'provided' && !$to && $method_now !== '410') {
             return new WP_Error('devdredi_bad_input', __('to needs at least one valid http(s) destination URL.', 'devdome-redirect-manager'));
         }
         $ws('links_list', implode("\n", $to));
-    } elseif ($all && $dm_now === 'provided') {
+    } elseif ($all && $dm_now === 'provided' && $method_now !== '410') {
         return new WP_Error('devdredi_bad_input', __('to is required for destination_mode provided.', 'devdome-redirect-manager'));
     }
     if ($has('found_link_contains')) {
@@ -547,6 +563,10 @@ function devdredi_ability_apply_spec($rid, $spec, $all)
         $td = preg_replace('~[/?\#].*$~', '', $td);
         if ($td !== '' && !preg_match('/^([a-z0-9](-?[a-z0-9])*\.)+[a-z]{2,}$/', $td)) {
             return new WP_Error('devdredi_bad_input', __('transit_domain is not a valid domain.', 'devdome-redirect-manager'));
+        }
+        // The site's own domain as the transit domain sends every visitor back to the same address, without end.
+        if ($td !== '' && $td === preg_replace('#^www\.#i', '', strtolower((string) wp_parse_url(home_url(), PHP_URL_HOST)))) {
+            return new WP_Error('devdredi_bad_input', __('transit_domain cannot be this site\'s own domain.', 'devdome-redirect-manager'));
         }
         $ws('transit_domain', $td);
     }
@@ -852,7 +872,7 @@ function devdredi_ability_apply_spec($rid, $spec, $all)
     if ($what_final === 'referrer' && !devdredi_referrer_list((string) $cur('referrer_list', ''))) {
         return new WP_Error('devdredi_bad_input', __('from must hold at least one referring domain or word for what = referring_sites.', 'devdome-redirect-manager'));
     }
-    if ((string) $cur('redirect_source', 'provided') === 'provided' && trim((string) $cur('links_list', '')) === '') {
+    if ((string) $cur('redirect_source', 'provided') === 'provided' && (string) $cur('redirect_type', 'js') !== '410' && trim((string) $cur('links_list', '')) === '') {
         return new WP_Error('devdredi_bad_input', __('to is required when destination_mode is provided.', 'devdome-redirect-manager'));
     }
     if ((int) $cur('geo_filter_enabled', 0) === 1) {

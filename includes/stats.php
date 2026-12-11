@@ -385,7 +385,16 @@ add_action('init', function(){
             // send visitors to (its links list, fallback and custom domains); any other destination is a forged
             // pixel and is counted nowhere. Keys are capped so the per-dimension lists cannot be bloated.
             $dest_host = $host ? preg_replace('#^www\.#i', '', strtolower((string) $host)) : '';
-            $dest_ok   = ($dest_host !== '') && function_exists('devdredi_allowed_redirect_hosts') && in_array($dest_host, devdredi_allowed_redirect_hosts(), true);
+            $allowed   = function_exists('devdredi_allowed_redirect_hosts') ? devdredi_allowed_redirect_hosts() : array();
+            $dest_ok   = ($dest_host !== '') && isset($allowed[$dest_host]); // the list is host => true: in_array() looked for the host among the values and never found one
+            // "Links found on page": the destination is a link the page itself carried, so no host list can name it.
+            // The event counts when the rule is a found-links rule and names one of that rule's own patterns.
+            if (!$dest_ok && $dest_host !== '' && isset($data['fp']) && is_string($data['fp']) && $data['fp'] !== '' && (string) devdredi_get_setting('redirect_source', 'provided') === 'found') {
+                foreach (explode("\n", (string) devdredi_get_setting('page_links_contains', '')) as $devdredi_ln) {
+                    $devdredi_parts = explode('|', $devdredi_ln);
+                    if (trim($devdredi_parts[0]) !== '' && trim($devdredi_parts[0]) === $data['fp']) { $dest_ok = true; break; }
+                }
+            }
             if ($host && $dest_ok && in_array($scheme, array('http','https'), true)) {
                 devdredi_count_js_redirect(substr($label, 0, 255), substr($out, 0, 255), $rid, substr($ref, 0, 255), $is_slc, $is_404, isset($data['fp']) ? substr(sanitize_text_field((string) $data['fp']), 0, 255) : '');
                 status_header(204);

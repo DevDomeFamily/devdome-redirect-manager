@@ -2,13 +2,13 @@
 Contributors: devdome
 Tags: url rotator, link rotator, geo redirect, geotargeting, device redirect
 Requires at least: 5.6
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.5.10
+Stable tag: 1.6.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Set up 301 and 302 redirects, URL rotation, geo redirect and device redirect rules, plus domain forwarding and per-rule statistics.
+Free. Set up 301 and 302 redirects, URL rotation, geo redirect and device redirect rules, plus domain forwarding and per-rule statistics.
 
 == Description ==
 
@@ -263,6 +263,20 @@ Those two build inputs are not included in the distributed package. Ask for them
 
 == Changelog ==
 
+= 1.6.0 =
+* Shared DevDome library 1.7.18.
+* JavaScript redirects are counted in the statistics. Before, none of them was counted.
+* Redirects from Links Found On Page and redirects to the transit domain are counted too.
+* Picking only the homepage under URLs To Redirect redirects the homepage only, not every page of the site.
+* A delayed new-tab redirect is counted when the tab opens, and not at all when the tab was blocked or closed first.
+* A tab the plugin opens gets no handle on your page.
+* A rule imported from CSV runs on every visit, and keeps doing so after a Save.
+* A transit domain equal to the site's own domain is refused, because it would loop.
+* The title on the meta refresh page shows an ampersand correctly.
+* Counters keep their value when the database could not be read.
+* $1 to $9 in a destination come from the rule that matched only.
+* Abilities: a 410 rule needs no destination, and pattern sources (^ and *) are stored as typed.
+
 = 1.5.10 =
 
 * New redirect method 410 Gone: the rule answers that the address was removed for good instead of redirecting, with no destination needed; also available to agents (method: 410).
@@ -376,6 +390,9 @@ Those two build inputs are not included in the distributed package. Ask for them
 Older entries: see changelog.txt in the plugin folder.
 
 == Upgrade Notice ==
+
+= 1.6.0 =
+JavaScript redirects are counted in the statistics, a homepage-only rule no longer redirects the whole site, and the shared DevDome library 1.7.18.
 
 = 1.5.10 =
 Statistics hardening and shared DevDome library 1.7.16. Rules and statistics are unaffected.
