@@ -40,12 +40,17 @@ function devdredi_csv_rows($text)
 }
 
 /**
- * Lower-cased source without a trailing slash, for duplicate detection only (the rule keeps the text as typed).
+ * The source as the matcher compares it, lower-cased up to the "?", for duplicate detection only (the rule keeps the text as typed). The slash at the end stays:
+ * "/shop/" also covers the addresses below it, "/shop" does not.
  */
 function devdredi_csv_source_key($source)
 {
-    $k = strtolower(trim((string) $source));
-    return (strlen($k) > 1) ? rtrim($k, '/') : $k;
+    $source = trim((string) $source);
+    if (devdredi_pattern_kind($source) === 'regex') {
+        return $source; // \d and \D are two patterns
+    }
+    $parts = explode('?', $source, 2); // ?coupon=VIP and ?coupon=vip are two addresses
+    return strtolower($parts[0]) . (isset($parts[1]) ? '?' . $parts[1] : '');
 }
 
 /**
@@ -96,13 +101,17 @@ function devdredi_csv_import_plan($rows, $existing_sources)
             $plan['invalid'][] = array('line' => $line, 'why' => 'source is empty or longer than 2000 characters');
             continue;
         }
+        if (!devdredi_pattern_valid($source) || !devdredi_pattern_valid(devdredi_clean_text($source))) { // as it is, and as it is stored
+            $plan['invalid'][] = array('line' => $line, 'why' => 'source is a pattern that does not work (for example an open bracket)');
+            continue;
+        }
         if (!in_array($method, devdredi_csv_methods(), true)) {
             $plan['invalid'][] = array('line' => $line, 'why' => 'method must be 301, 302, 307, 308, 410, js or meta');
             continue;
         }
         if ($method !== '410') {
             $scheme = strtolower((string) wp_parse_url($destination, PHP_URL_SCHEME));
-            if ($destination === '' || !in_array($scheme, array('http', 'https'), true) || !wp_parse_url($destination, PHP_URL_HOST)) {
+            if ($destination === '' || !in_array($scheme, array('http', 'https'), true) || !devdredi_is_destination($destination)) {
                 $plan['invalid'][] = array('line' => $line, 'why' => 'destination must be an http or https URL');
                 continue;
             }

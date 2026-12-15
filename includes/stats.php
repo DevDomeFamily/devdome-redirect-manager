@@ -195,7 +195,7 @@ function devdredi_track_visit($link_label, $outgoing_url = null, $status_code = 
     // a visitor could otherwise grow the 20,000-entry lists with kilobyte-long values that every public page
     // view reads and rewrites. The lists are only ever counted, so a digest serves them the same.
     if (!empty($_COOKIE['ddc_sid']) && is_string($_COOKIE['ddc_sid'])) {
-        $sid = (string) wp_unslash($_COOKIE['ddc_sid']);
+        $sid = sanitize_text_field(wp_unslash($_COOKIE['ddc_sid']));
         if (preg_match('/^[a-f0-9]{16,64}$/', $sid)) { $ip = 'sid:' . $sid; }
     }
     $ip  = ($ip !== '') ? substr(hash('sha256', $ip), 0, 32) : '';
@@ -324,8 +324,8 @@ function devdredi_count_js_redirect($label, $out, $rid, $ref, $is_slc, $is_404, 
 add_action('init', function(){
     // phpcs:disable WordPress.Security.NonceVerification.Recommended -- public redirect-counter pixel hit by visitors; no nonce by design.
     if (isset($_GET['devdredi_r']) && $_GET['devdredi_r'] == '1') {
-        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- base64 payload; validated + each field sanitized after decode.
         // Every parameter is a string or nothing: an array (p[]=x) must never reach strtr()/sanitize (a public 500 on PHP 8).
+        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- base64 payload; validated + each field sanitized after decode.
         $gs = function ($k) { return (isset($_GET[$k]) && is_string($_GET[$k])) ? substr(wp_unslash($_GET[$k]), 0, 2048) : ''; };
         // Security review 2026-10-19 #2: at most 60 counter pixels per address per 10 minutes; past that the
         // pixel answers 204 and counts nothing (a client cannot mint thousands of counter rows).

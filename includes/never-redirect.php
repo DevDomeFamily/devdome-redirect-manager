@@ -70,8 +70,9 @@ function devdredi_never_clean_uas($raw)
     $lines = is_array($raw) ? $raw : preg_split('/[\r\n]+/', (string) $raw);
     $out = array();
     foreach ($lines as $line) {
-        $e = is_scalar($line) ? substr(trim(sanitize_text_field((string) $line)), 0, 300) : '';
-        if (strlen($e) >= 5 && !in_array($e, $out, true)) {
+        $e = is_scalar($line) ? trim(devdredi_clean_line((string) $line)) : '';
+        // Longer than 300: left out. Cut short it would match more visitors than the line that was entered.
+        if (strlen($e) >= 5 && strlen($e) <= 300 && !in_array($e, $out, true)) {
             $out[] = $e;
         }
         if (count($out) >= 200) {
@@ -136,9 +137,11 @@ function devdredi_never_redirect_reason()
     }
     $uas = devdredi_get_bool_setting('never_uas_enabled', 0) ? array_filter(explode("\n", (string) devdredi_get_setting('never_uas', ''))) : array();
     if ($uas) {
-        $ua = isset($_SERVER['HTTP_USER_AGENT']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'])) : '';
+        $raw = isset($_SERVER['HTTP_USER_AGENT']) && is_string($_SERVER['HTTP_USER_AGENT']) ? wp_unslash($_SERVER['HTTP_USER_AGENT']) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- cleaned on the next line, %XX kept
+        $ua  = devdredi_clean_line($raw);
+        $old = strpos($ua, '%') === false ? '' : sanitize_text_field($raw); // what versions before 1.6.1 compared
         foreach ($uas as $needle) {
-            if ($ua !== '' && stripos($ua, $needle) !== false) {
+            if ($ua !== '' && (stripos($ua, $needle) !== false || ($old !== '' && stripos($old, $needle) !== false && devdredi_is_old_entry($needle)))) {
                 return 'ua';
             }
         }

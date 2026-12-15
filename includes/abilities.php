@@ -165,45 +165,6 @@ function devdredi_ability_ws($rid, $key, $value)
     return devdredi_raw_update_setting('rule__' . $rid . '__' . $key, $value) !== false;
 }
 
-/** Every stored row of one rule (setting_name => raw stored value), taken before a write so it can be rolled back. */
-function devdredi_ability_snapshot_rule($rid)
-{
-    global $wpdb;
-    $t = $wpdb->prefix . 'devdredi_settings';
-    // phpcs:disable WordPress.DB, PluginCheck.Security.DirectDB -- plugin's own settings table; $t from $wpdb->prefix; LIKE value prepared.
-    $rows = $wpdb->get_results($wpdb->prepare(
-        "SELECT setting_name, setting_value FROM $t WHERE setting_name LIKE %s",
-        $wpdb->esc_like('rule__' . $rid . '__') . '%'
-    ), ARRAY_A);
-    // phpcs:enable WordPress.DB, PluginCheck.Security.DirectDB
-    if ($wpdb->last_error !== '') {
-        return null; // a failed read is not an empty rule: the caller must not write (or wipe) anything
-    }
-    $out = array();
-    foreach ((array) $rows as $row) {
-        $out[$row['setting_name']] = $row['setting_value'];
-    }
-    return $out;
-}
-
-/** Put a rule back exactly as devdredi_ability_snapshot_rule() saw it (rows and the rules index). */
-function devdredi_ability_restore_rule($rid, $snapshot, $rules)
-{
-    global $wpdb;
-    $t = $wpdb->prefix . 'devdredi_settings';
-    if (!is_array($snapshot)) {
-        return false; // never wipe a rule to put back a snapshot that was not read
-    }
-    devdredi_db_guard_rebase(); // the restore undoes the failure that called it; its OWN failures still count (DESIGN.md 24)
-    $ok = devdredi_delete_rule_settings($rid);
-    foreach ($snapshot as $name => $value) {
-        // phpcs:disable WordPress.DB, PluginCheck.Security.DirectDB -- plugin's own settings table; raw values written back unchanged.
-        $ok = $wpdb->insert($t, array('setting_name' => $name, 'setting_value' => $value), array('%s', '%s')) !== false && $ok;
-        // phpcs:enable WordPress.DB, PluginCheck.Security.DirectDB
-    }
-    return devdredi_save_rules($rules) && $ok;
-}
-
 function devdredi_ability_lines($text)
 {
     return array_values(array_filter(array_map('trim', explode("\n", (string) $text))));
@@ -431,6 +392,8 @@ function devdredi_ability_apply_spec($rid, $spec, $all)
     $ws  = function ($k, $v) use ($rid) { devdredi_ability_ws($rid, $k, $v); };
     $cur = function ($k, $d = '') use ($rid) { return devdredi_ability_rs($rid, $k, $d); };
 
+    $old_lists = devdredi_old_entry_lists($rid); // before anything is written
+
     // what + from
     $what_map = array('entire_website' => 'entire_website', 'selected_pages' => 'selected_existing', 'custom_paths' => 'custom_urls', 'all_404' => 'all_404', 'referring_sites' => 'referrer');
     $what_in = (string) $get('what', array_key_exists('from', $spec) ? 'custom_paths' : 'entire_website');
@@ -444,7 +407,7 @@ function devdredi_ability_apply_spec($rid, $spec, $all)
     if ($has('from')) {
         $from = array();
         foreach ((array) $get('from', array()) as $s) {
-            $s = trim(sanitize_text_field((string) $s));
+            $s = trim(devdredi_clean_line((string) $s));
             if ($s !== '') {
                 $from[] = $s;
             }
@@ -469,9 +432,11 @@ function devdredi_ability_apply_spec($rid, $spec, $all)
                     continue;
                 }
                 $plain = function_exists('devdredi_normalize_path') ? devdredi_normalize_path($item) : $item;
-                if ($plain !== '') {
-                    $norm[] = $plain;
+                if ($plain === '') {
+                    /* translators: %s: the entry that is not valid */
+                    return new WP_Error('devdredi_bad_input', sprintf(__('from: "%s" is not a path, an address or a pattern.', 'devdome-redirect-manager'), $item));
                 }
+                $norm[] = $plain;
             }
             $ws('custom_links_list', implode("\n", array_unique($norm)));
         } elseif ($what_now === 'selected_existing') {
@@ -494,7 +459,7 @@ function devdredi_ability_apply_spec($rid, $spec, $all)
     if ($has('referrer_pages')) {
         $pages = array();
         foreach ((array) $get('referrer_pages', array()) as $s) {
-            $s = trim(sanitize_text_field((string) $s));
+            $s = trim(devdredi_clean_line((string) $s));
             if ($s !== '') {
                 $pages[] = $s;
             }
@@ -537,10 +502,16 @@ function devdredi_ability_apply_spec($rid, $spec, $all)
     if ($has('to')) {
         $to = array();
         foreach ((array) $get('to', array()) as $u) {
-            $u = esc_url_raw(trim((string) $u), array('http', 'https'));
-            if ($u !== '' && wp_parse_url($u, PHP_URL_HOST)) {
-                $to[] = $u;
+            $typed = trim((string) $u);
+            $u = esc_url_raw($typed, array('http', 'https'));
+            if ($u === '' || !devdredi_is_destination($typed) || !devdredi_is_destination($u)) {
+                if ($typed === '') {
+                    continue;
+                }
+                /* translators: %s: the entry that is not valid */
+                return new WP_Error('devdredi_bad_input', sprintf(__('to: "%s" is not a web address visitors can be sent to (http or https, with a full host name).', 'devdome-redirect-manager'), devdredi_clean_line($typed)));
             }
+            $to[] = $u;
         }
         // 410 Gone has no destination (the schema says so): only a redirecting method needs one.
         if ($dm_now === 'provided' && !$to && $method_now !== '410') {
@@ -551,7 +522,13 @@ function devdredi_ability_apply_spec($rid, $spec, $all)
         return new WP_Error('devdredi_bad_input', __('to is required for destination_mode provided.', 'devdome-redirect-manager'));
     }
     if ($has('found_link_contains')) {
-        $ws('page_links_contains', implode("\n", array_filter(array_map(function ($p) { return trim(sanitize_text_field((string) $p)); }, (array) $get('found_link_contains', array())))));
+        $found = array_filter(array_map(function ($p) { return trim(devdredi_clean_line((string) $p)); }, (array) $get('found_link_contains', array())), 'strlen');
+        foreach ($found as $p) {
+            if (!preg_match('/^[^\s|]+(\|[1-9]\d*)?$/', $p)) {
+                return new WP_Error('devdredi_bad_input', __('found_link_contains: each entry is a part of a link without spaces, optionally followed by |2 for the second matching link.', 'devdome-redirect-manager'));
+            }
+        }
+        $ws('page_links_contains', implode("\n", $found));
     }
     if ($dm_now === 'found' && devdredi_ability_lines($cur('page_links_contains', '')) === array()) {
         return new WP_Error('devdredi_bad_input', __('found_link_contains needs at least one pattern for destination_mode found.', 'devdome-redirect-manager'));
@@ -846,7 +823,12 @@ function devdredi_ability_apply_spec($rid, $spec, $all)
         $ws('fallback_mode', $fm);
     }
     if ($has('fallback_url')) {
-        $ws('fallback_url', esc_url_raw(trim((string) $get('fallback_url', '')), array('http', 'https')));
+        $fb_typed = trim((string) $get('fallback_url', ''));
+        $fb = esc_url_raw($fb_typed, array('http', 'https'));
+        if ($fb_typed !== '' && ($fb === '' || !devdredi_is_destination($fb_typed, true) || !devdredi_is_destination($fb, true))) {
+            return new WP_Error('devdredi_bad_input', __('fallback_url must be a full http or https address.', 'devdome-redirect-manager'));
+        }
+        $ws('fallback_url', $fb);
     }
     if ((string) $cur('fallback_mode', 'leave') === 'send' && (string) $cur('fallback_url', '') === '') {
         return new WP_Error('devdredi_bad_input', __('fallback_url is required when fallback_mode is send.', 'devdome-redirect-manager'));
@@ -882,6 +864,7 @@ function devdredi_ability_apply_spec($rid, $spec, $all)
             return new WP_Error('devdredi_bad_input', __('geo_countries is required when geo_enabled is true.', 'devdome-redirect-manager'));
         }
     }
+    devdredi_keep_old_entries($rid, $old_lists);
     return true;
 }
 
@@ -934,7 +917,7 @@ function devdredi_register_abilities()
             'category'            => 'devdome-redirect-manager',
             'input_schema'        => $in,
             'output_schema'       => $out,
-            'execute_callback'    => function ($input = array()) use ($cb) { return devdredi_ability_guarded($cb, $input); },
+            'execute_callback'    => function ($input = array()) use ($cb, $kind) { return devdredi_ability_guarded($cb, $input, $kind !== 'read'); },
             'permission_callback' => 'devdredi_ability_can',
             'meta'                => devdredi_ability_meta($kind),
         ));
@@ -1013,14 +996,23 @@ function devdredi_register_abilities()
 
 /**
  * DESIGN.md 24: every ability runs inside a guard window. A query that failed and that the handler did not turn
- * into its own WP_Error becomes WP_Error devdredi_db_error instead of a success answer.
+ * into its own WP_Error becomes WP_Error devdredi_db_error instead of a success answer. An ability that changes
+ * something runs alone: the rule list is one row, and two changes at once lose one of them.
  */
-function devdredi_ability_guarded($cb, $input)
+function devdredi_ability_guarded($cb, $input, $changes = false)
 {
     devdredi_db_guard_begin();
+    $locked = false;
     try {
-        $r = call_user_func($cb, $input);
+        $locked = $changes && devdredi_rules_lock(true);
+        $r = (!$changes || $locked)
+            ? call_user_func($cb, $input)
+            : new WP_Error('devdredi_busy', __('Another change of the redirect rules is running. Nothing was changed; try again.', 'devdome-redirect-manager'));
     } finally {
+        devdredi_buffer_drop();
+        if ($locked) {
+            devdredi_rules_lock(false);
+        }
         $failed = devdredi_db_guard_failed();
         devdredi_db_guard_end();
     }
@@ -1198,7 +1190,7 @@ function devdredi_ability_create($input = array())
     $input = is_array($input) ? $input : array();
     $start = !empty($input['start']);
     unset($input['start']);
-    $name  = isset($input['name']) ? sanitize_text_field((string) $input['name']) : '';
+    $name  = isset($input['name']) ? devdredi_clean_line((string) $input['name']) : '';
 
     $rules = devdredi_get_rules();
     if (devdredi_rules_index_unreadable()) {
@@ -1238,7 +1230,7 @@ function devdredi_ability_create($input = array())
 
     $GLOBALS['devdredi_write_failed'] = false; // from the first write on, every failure counts
     unset($GLOBALS['devdredi_read_failed']);
-    $rules_before = $rules; // the verified index: every rollback puts THIS back, never a fresh (possibly failed) read
+    devdredi_buffer_begin(); // nothing is stored before the whole rule is accepted
     $rules[] = array('id' => $rid, 'nickname' => $name, 'priority' => count($rules) + 1);
     devdredi_save_rules($rules);
     devdredi_ability_ws($rid, 'plugin_state', 'stopped');
@@ -1252,30 +1244,21 @@ function devdredi_ability_create($input = array())
         $ok = new WP_Error('devdredi_save_failed', __('A setting could not be written (database error); the rule was not created.', 'devdome-redirect-manager'));
     }
     if (is_wp_error($ok)) {
-        // Roll the half-written rule back so a refused spec leaves nothing behind; say so when even that failed.
-        devdredi_db_guard_rebase(); // the undo of the failed step is not refused by that failure (DESIGN.md 24)
-        $gone = devdredi_delete_rule_settings($rid);
-        $gone = devdredi_save_rules($rules_before) && $gone;
-        if (!$gone) {
-            return new WP_Error('devdredi_restore_failed', $ok->get_error_message() . ' ' . __('The half-created rule could not be removed (database error); delete it from the rule list.', 'devdome-redirect-manager'));
-        }
+        devdredi_buffer_drop(); // a refused spec leaves nothing behind
         return $ok;
     }
     if ($start) {
         devdredi_ability_ws($rid, 'plugin_state', 'running');
         devdredi_ability_ws($rid, 'start_time', current_time('timestamp'));
-        if (devdredi_ability_rs($rid, 'purge_cache_on_save', 1)) {
-            devdredi_ability_purge_for_rule($rid);
-        }
     }
-    if (!empty($GLOBALS['devdredi_write_failed'])) {
-        // A late write (start, purge flag) failed: the rule is not what was asked, remove it.
-        devdredi_db_guard_rebase(); // the undo of the failed step is not refused by that failure (DESIGN.md 24)
-        $gone = devdredi_delete_rule_settings($rid);
-        $gone = devdredi_save_rules($rules_before) && $gone;
-        return new WP_Error($gone ? 'devdredi_save_failed' : 'devdredi_restore_failed', $gone
+    $stored = devdredi_buffer_commit();
+    if (!$stored) {
+        return new WP_Error($stored === false ? 'devdredi_save_failed' : 'devdredi_restore_failed', $stored === false
             ? __('A setting could not be written (database error); the rule was not created.', 'devdome-redirect-manager')
             : __('A setting could not be written AND the half-created rule could not be removed (database error); delete it from the rule list.', 'devdome-redirect-manager'));
+    }
+    if ($start && devdredi_ability_rs($rid, 'purge_cache_on_save', 1)) {
+        devdredi_ability_purge_for_rule($rid);
     }
     $r = devdredi_ability_find_rule($rid);
     if (!$r) {
@@ -1294,14 +1277,9 @@ function devdredi_ability_update($input = array())
     if (!$r) {
         return new WP_Error('devdredi_not_found', __('Redirect rule not found.', 'devdome-redirect-manager'));
     }
-    // All or nothing: the spec is applied key by key, so keep a copy to put back if any key is refused.
-    $before_rules = devdredi_get_rules();
+    devdredi_get_rules();
     if (devdredi_rules_index_unreadable()) {
         return new WP_Error('devdredi_db_read', __('The rule list could not be read (database error); nothing was changed.', 'devdome-redirect-manager'));
-    }
-    $snapshot     = devdredi_ability_snapshot_rule($rid);
-    if ($snapshot === null) {
-        return new WP_Error('devdredi_db_read', __('The rule could not be read (database error); nothing was changed.', 'devdome-redirect-manager'));
     }
     // Geo targeting sends visitor IP addresses to the DevDome geo service: turning it on needs the user's yes.
     $geo_now = (bool) devdredi_ability_rs($rid, 'geo_filter_enabled', 0);
@@ -1337,14 +1315,16 @@ function devdredi_ability_update($input = array())
     unset($input['confirm']);
     $GLOBALS['devdredi_write_failed'] = false; // from the first write (the name) on
     unset($GLOBALS['devdredi_read_failed']);   // and any read that fails while the spec is applied fed a write a guessed value
+    devdredi_buffer_begin();                   // all or nothing: the spec is applied key by key and published at the end
     if (array_key_exists('name', $input)) {
         $rules = devdredi_get_rules();
         if (devdredi_rules_index_unreadable()) {
+            devdredi_buffer_drop();
             return new WP_Error('devdredi_db_read', __('The rule list could not be read (database error); nothing was changed.', 'devdome-redirect-manager'));
         }
         foreach ($rules as &$x) {
             if ($x['id'] === $rid) {
-                $x['nickname'] = sanitize_text_field((string) $input['name']);
+                $x['nickname'] = devdredi_clean_line((string) $input['name']);
             }
         }
         unset($x);
@@ -1362,10 +1342,15 @@ function devdredi_ability_update($input = array())
         $ok = new WP_Error('devdredi_save_failed', __('A setting could not be written (database error); the rule was put back as it was.', 'devdome-redirect-manager'));
     }
     if (is_wp_error($ok)) {
-        if (!devdredi_ability_restore_rule($rid, $snapshot, $before_rules)) {
-            return new WP_Error('devdredi_restore_failed', $ok->get_error_message() . ' ' . __('The rule could not be put back exactly as it was (database write failed); check it before running it.', 'devdome-redirect-manager'));
-        }
+        devdredi_buffer_drop();
         return $ok;
+    }
+    $stored = devdredi_buffer_commit();
+    if ($stored === null) {
+        return new WP_Error('devdredi_restore_failed', __('A setting could not be written AND the rule could not be put back exactly as it was (database write failed); check it before running it.', 'devdome-redirect-manager'));
+    }
+    if (!$stored) {
+        return new WP_Error('devdredi_save_failed', __('A setting could not be written (database error); the rule was put back as it was.', 'devdome-redirect-manager'));
     }
     if (devdredi_ability_rs($rid, 'purge_cache_on_save', 1)) {
         devdredi_ability_purge_for_rule($rid);
@@ -1441,11 +1426,11 @@ function devdredi_ability_duplicate($input = array())
     }
     $ids   = array_map(function ($r) { return $r['id']; }, $rules);
     $newid = devdredi_new_rule_id($ids);
-    $name = isset($input['name']) ? sanitize_text_field((string) $input['name']) : '';
+    $name = isset($input['name']) ? devdredi_clean_line((string) $input['name']) : '';
     if ($name === '') {
         $name = (!empty($src['nickname']) ? $src['nickname'] : 'Rule') . ' copy';
     }
-    $copied = devdredi_copy_rule_settings($rid, $newid);
+    $copied = devdredi_copy_rule_stopped($rid, $newid);
     // A copy never starts running and carries no statistics (same as the wp-admin Duplicate). Every write checked.
     $copied = devdredi_ability_ws($newid, 'plugin_state', 'stopped') && $copied;
     $copied = devdredi_ability_ws($newid, 'start_time', 0) && $copied;

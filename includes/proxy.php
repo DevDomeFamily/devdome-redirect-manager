@@ -73,21 +73,20 @@ function devdredi_remote_is_cloudflare()
  */
 function devdredi_forwarded_client_ip()
 {
-    $clean = function ($v) { return trim(sanitize_text_field(wp_unslash((string) $v))); };
     if (!empty($_SERVER['HTTP_CF_CONNECTING_IP']) && devdredi_remote_is_cloudflare()) {
-        $ip = $clean($_SERVER['HTTP_CF_CONNECTING_IP']);
+        $ip = sanitize_text_field(wp_unslash($_SERVER['HTTP_CF_CONNECTING_IP']));
         if (filter_var($ip, FILTER_VALIDATE_IP)) {
             return $ip;
         }
     }
     if (!empty($_SERVER['HTTP_X_REAL_IP'])) {
-        $ip = $clean($_SERVER['HTTP_X_REAL_IP']);
+        $ip = sanitize_text_field(wp_unslash($_SERVER['HTTP_X_REAL_IP']));
         if (filter_var($ip, FILTER_VALIDATE_IP) && !devdredi_ip_in_cidrs($ip, devdredi_proxy_cidrs())) {
             return $ip;
         }
     }
     if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-        $parts = array_reverse(array_map('trim', explode(',', $clean($_SERVER['HTTP_X_FORWARDED_FOR']))));
+        $parts = array_reverse(array_map('trim', explode(',', sanitize_text_field(wp_unslash($_SERVER['HTTP_X_FORWARDED_FOR'])))));
         foreach ($parts as $ip) {
             if ($ip === '' || !filter_var($ip, FILTER_VALIDATE_IP)) {
                 return ''; // a chain with junk in it is not trusted at all

@@ -153,6 +153,15 @@ function devdredi_daily_limit_range_changed($old_min, $old_max, $new_min, $new_m
     if ((int) $old_min === (int) $new_min && (int) $old_max === (int) $new_max) {
         return;
     }
+    $rid = devdredi_active_rule_id();
+    if (devdredi_buffer_then(function () use ($rid, $old_min, $old_max, $new_min, $new_max) {
+        $prev = isset($GLOBALS['devdredi_rule']) ? $GLOBALS['devdredi_rule'] : null;
+        $GLOBALS['devdredi_rule'] = $rid;
+        devdredi_daily_limit_range_changed($old_min, $old_max, $new_min, $new_max);
+        $GLOBALS['devdredi_rule'] = $prev;
+    })) {
+        return; // a change is being collected: today's limit is picked when it is published
+    }
     list($cap_row) = devdredi_daily_limit_rows();
     if ((int) $new_max <= 0) {
         $done = devdredi_daily_limit_sql('DELETE FROM {table} WHERE setting_name = %s', array($cap_row));

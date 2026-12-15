@@ -59,7 +59,7 @@ function devdredi_rule_editable_defaults()
         'links_list' => '', 'custom_links_list' => '', 'selected_links_list' => '', 'selected_links_meta' => '', 'referrer_list' => '', 'referrer_only_selected' => 0,
         'page_links_contains' => '', 'transit_domain' => '', 'fallback_url' => '', 'plugin_state' => 'stopped',
         'run_weekdays' => array(), 'specific_times' => array(),
-        'schedule_start_date' => '', 'schedule_end_date' => '',
+        'schedule_start_date' => '', 'schedule_end_date' => '', 'kept_numbers' => array(),
     );
 }
 
@@ -80,7 +80,124 @@ function devdredi_rule_editable_settings($rid)
         }
         wp_die(esc_html__('The rule settings could not be read (database error). Reload the page and try again; nothing was changed.', 'devdome-redirect-manager'));
     }
+    // A mark of what the form was filled with: Save compares it, so an older form never undoes a newer change in silence.
+    $out['nickname'] = '';
+    foreach (devdredi_get_rules() as $r) {
+        if ($r['id'] === $rid) { $out['nickname'] = isset($r['nickname']) ? (string) $r['nickname'] : ''; }
+    }
+    if (devdredi_rules_index_unreadable()) {
+        if (wp_doing_ajax()) { wp_send_json_error('the rule list could not be read (database error); reload the page'); }
+        wp_die(esc_html__('The rule list could not be read (database error). Reload the page and try again; nothing was changed.', 'devdome-redirect-manager'));
+    }
+    $marked = $out;
+    unset($marked['plugin_state']); // starting or stopping a rule changes no setting
+    $out['_mark'] = md5((string) wp_json_encode($marked));
+    $out['_show'] = devdredi_shown_numbers($out);
     return $out;
+}
+
+/**
+ * What the number fields show. A number whose option is not in use (Instant, Every visit, a server redirect) is stored
+ * as 0 for the redirect and kept beside it, so choosing the option again brings it back.
+ */
+function devdredi_shown_numbers(array $s)
+{
+    $kept = is_array($s['kept_numbers']) ? $s['kept_numbers'] : array();
+    $num  = function ($k, $least = 0) use ($kept) { return isset($kept[$k]) && is_numeric($kept[$k]) ? max($least, $kept[$k] + 0) : $least; };
+    $out  = array();
+    foreach (array('same_tab_delay', 'new_tab_delay') as $pair) {
+        $on = (float) $s[$pair . '_min'] > 0 || (float) $s[$pair . '_max'] > 0;
+        $out[$pair . '_mode'] = $on ? 'delay' : 'instant';
+        foreach (array('_min', '_max') as $end) {
+            $out[$pair . $end] = $on ? (float) $s[$pair . $end] : $num($pair . $end);
+        }
+    }
+    $out['same_tab_require_click'] = ((int) $s['same_tab_require_click'] || ($out['same_tab_delay_mode'] === 'instant' && $num('same_tab_require_click'))) ? 1 : 0;
+    $never   = $s['run_once'] === 'never';
+    $minutes = $never ? 0 : (int) $s['revisit_delay'];
+    $unit    = in_array($s['revisit_delay_unit'], array('minutes', 'hours', 'days'), true) ? $s['revisit_delay_unit'] : 'minutes';
+    $mult    = ($unit === 'days') ? 1440 : (($unit === 'hours') ? 60 : 1);
+    if ($minutes % $mult) { // an agent can store 90 minutes with "hours": shown as it is, not as 1
+        $unit = 'minutes';
+        $mult = 1;
+    }
+    $out['rf_freq']            = $never ? 'always' : ($minutes > 0 ? 'window' : 'once');
+    $out['rf_matchby']         = ($never ? (isset($kept['rf_matchby']) ? $kept['rf_matchby'] : 'ip') : $s['run_once']) === 'ip_ua' ? 'ip_ua' : 'ip';
+    $out['open_on_every']      = $never ? (int) $num('open_on_every', 1) : max(1, (int) $s['open_on_every']);
+    $out['revisit_delay']      = $minutes > 0 ? intdiv($minutes, $mult) : (int) $num('revisit_delay');
+    $out['revisit_delay_unit'] = $unit;
+    $open = $s['redirect_type'] === 'js' ? $s['open_mode'] : (isset($kept['open_mode']) ? $kept['open_mode'] : 'same_tab');
+    $out['open_mode_kept']     = $open === 'new_tab' ? 'new_tab' : 'same_tab';
+    return $out;
+}
+
+/** Where the settings form posts to. The address says it is our form, also when the post arrives cut off. */
+function devdredi_form_url()
+{
+    return admin_url('admin.php?page=devdome-redirect-manager&rm_form=1');
+}
+
+/** The rule ids in their order, as one text. */
+function devdredi_order_text(array $rules)
+{
+    return implode(',', array_map(function ($r) { return $r['id']; }, $rules));
+}
+
+/** True when every field that is always on the form arrived, as one value, and every choice is one the form offers. */
+function devdredi_form_is_whole()
+{
+    // phpcs:disable WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput -- the caller verified the nonce; compared only, nothing is stored here
+    foreach ($_POST as $key => $value) {
+        if (!is_string($value) && $key !== 'never_roles') {
+            return false;
+        }
+    }
+    $choices = array(
+        'what_to_redirect' => array('entire_website', 'selected_existing', 'custom_urls', 'referrer', 'all_404'),
+        'redirect_source' => array('provided', 'found', 'transit'), 'redirect_type' => array('301', '302', '307', '308', '410', 'js', 'meta'),
+        'links_mode' => array('sequential', 'random', 'descending', 'skip_domain'), 'open_mode' => array('same_tab', 'new_tab'),
+        'run_once' => array('never', 'ip', 'ip_ua'), 'rf_freq' => array('always', 'once', 'window'), 'rf_matchby' => array('ip', 'ip_ua'),
+        'revisit_delay_unit' => array('minutes', 'hours', 'days'), 'run_mode' => array('unlimited', 'set_time'), 'fallback_mode' => array('leave', 'send'),
+        'geo_filter_mode' => array('whitelist', 'blacklist'), 'same_tab_delay_mode' => array('instant', 'delay'), 'new_tab_delay_mode' => array('instant', 'delay'),
+        'open_mode_kept' => array('same_tab', 'new_tab'), 'devdredi_form_end' => array('1'),
+    );
+    foreach ($choices as $key => $allowed) {
+        if (!isset($_POST[$key]) || !in_array($_POST[$key], $allowed, true)) {
+            return false;
+        }
+    }
+    $always = array('rm_rule_mark', 'rule_nickname', 'dd_nick_input', 'dd_ref_input', 'dd_custom_input', 'dd_prov_input', 'dd_transit_input', 'dd_plc_input', 'dd_bypass_input', 'rule_order', 'rm_order_was', 'links_list', 'custom_links_list', 'selected_links_list', 'selected_links_meta', 'page_links_contains', 'referrer_list',
+        'transit_domain', 'fallback_url', 'never_ips', 'never_uas', 'geo_filter_whitelist', 'geo_filter_blacklist', 'schedule_timezone', 'schedule_start_date', 'schedule_end_date',
+        'descending_spread', 'descending_seed', 'run_time_days', 'run_time_hours', 'run_time_minutes', 'same_tab_delay_min', 'same_tab_delay_max', 'new_tab_delay_min', 'new_tab_delay_max',
+        'after_click_min', 'after_click_max', 'same_tab_after_click_min', 'same_tab_after_click_max', 'open_on_every', 'revisit_delay', 'daily_limit_min', 'daily_limit_max');
+    for ($i = 1; $i <= 3; $i++) {
+        $always[] = 'specific_time_' . $i . '_start';
+        $always[] = 'specific_time_' . $i . '_end';
+    }
+    foreach ($always as $key) {
+        if (!isset($_POST[$key])) {
+            return false;
+        }
+    }
+    // phpcs:enable WordPress.Security.NonceVerification.Missing,WordPress.Security.ValidatedSanitizedInput
+    return true;
+}
+
+/** "Saved elsewhere meanwhile": nothing was written; one button sends the typed form again, against the settings of now. */
+function devdredi_print_stale_notice($mark, $order)
+{
+    echo '<div class="error inline" id="dd-save-stale"><p><strong>' . esc_html__('Nothing was saved: this rule was changed somewhere else (another tab, another administrator or an AI agent) after you opened this page.', 'devdome-redirect-manager') . '</strong></p><p>' . esc_html__('Below is the rule as it is stored now. To replace it with what you typed, use the button.', 'devdome-redirect-manager') . '</p><form method="post" action="' . esc_url(devdredi_form_url()) . '">';
+    foreach ($_POST as $key => $value) { // phpcs:ignore WordPress.Security.NonceVerification.Missing -- the caller verified it; printed back escaped, never stored here
+        if ('rm_rule_mark' === $key || 'rm_order_was' === $key) {
+            continue;
+        }
+        foreach (is_array($value) ? $value : array($value) as $one) {
+            if (is_string($one)) {
+                echo '<input type="hidden" name="' . esc_attr($key . (is_array($value) ? '[]' : '')) . '" value="' . esc_attr(str_replace('&', '&amp;', wp_check_invalid_utf8(wp_unslash($one)))) . '">';
+            }
+        }
+    }
+    echo '<input type="hidden" name="rm_rule_mark" value="' . esc_attr($mark) . '"><input type="hidden" name="rm_order_was" value="' . esc_attr($order) . '"><p><button type="submit" class="button button-primary">' . esc_html__('Save My Version', 'devdome-redirect-manager') . '</button></p></form></div>';
 }
 
 /** The rule-list rows as a string for the AJAX "add rule" answer (the page prints them with devdredi_print_rule_rows()). */
@@ -122,7 +239,7 @@ function devdredi_print_rule_rows($rm_rules, $rm_active, $rm_base, $rm_nonce)
                             <span class="dashicons dashicons-menu dd-rule-handle" title="Drag to reorder" style="cursor:grab;"></span>
                             <a class="dd-rule-id" draggable="false" href="<?php echo esc_url($rm_base . '&rule=' . $rid . '&_rmn=' . $rm_nonce); ?>" style="text-decoration:none;color:inherit;">Rule #<?php echo (int) ( $i + 1 ); ?></a>
                             <span class="dd-rule-pri">Priority <?php echo (int) ( $i + 1 ); ?></span>
-                            <input type="text" class="dd-rule-name" placeholder="Add rule nickname…" value="<?php echo esc_attr($nick); ?>"<?php echo $is_active ? '' : ' readonly'; ?> style="border:1px solid #d1d5db;border-radius:6px;padding:5px 9px;font-size:13px;min-width:220px;background:<?php echo $is_active ? '#fff' : '#f9fafb'; ?>;color:#374151;">
+                            <input type="text" class="dd-rule-name"<?php echo $is_active ? ' name="dd_nick_input"' : ''; ?> placeholder="Add rule nickname…" value="<?php echo devdredi_attr($nick); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- esc_attr() inside ?>"<?php echo $is_active ? '' : ' readonly'; ?> style="border:1px solid #d1d5db;border-radius:6px;padding:5px 9px;font-size:13px;min-width:220px;background:<?php echo $is_active ? '#fff' : '#f9fafb'; ?>;color:#374151;">
                             <span class="dd-rule-count">Total Redirects: <strong class="dd-rr-total"><?php echo (int) $life['red']; ?></strong></span>
                             <select class="dd-range" title="Stats time range" style="height:28px;border:1px solid #d1d5db;border-radius:6px;font-size:12px;font-weight:600;color:#374151;background:#fff;padding:0 6px;">
                                 <option value="all">All Time</option>
@@ -170,6 +287,7 @@ add_action('wp_ajax_devdredi_add_rule', function () {
     if (!current_user_can('manage_options')) { wp_send_json_error('forbidden', 403); }
     check_ajax_referer('devdredi_rule_action', '_n');
     devdredi_db_guard_begin(); // DESIGN.md 24: the handler answers through devdredi_json_success()
+    if (!devdredi_rules_lock(true)) { wp_send_json_error('another change of the rules is running; nothing was changed, try again'); }
     $rules = devdredi_get_rules();
     $ids = array_map(function ($r) { return $r['id']; }, $rules);
     if (devdredi_rules_index_unreadable()) {
@@ -204,6 +322,7 @@ add_action('wp_ajax_devdredi_rule_action', function () {
     if (!current_user_can('manage_options')) { wp_send_json_error('forbidden', 403); }
     check_ajax_referer('devdredi_rule_action', '_n');
     devdredi_db_guard_begin(); // DESIGN.md 24: the handler answers through devdredi_json_success()
+    if (!devdredi_rules_lock(true)) { wp_send_json_error('another change of the rules is running; nothing was changed, try again'); }
     $action  = isset($_POST['rm_action']) ? sanitize_text_field(wp_unslash($_POST['rm_action'])) : '';
     $target  = isset($_POST['rule']) ? sanitize_text_field(wp_unslash($_POST['rule'])) : '';
     $editing = isset($_POST['editing']) ? sanitize_text_field(wp_unslash($_POST['editing'])) : '';
@@ -226,7 +345,7 @@ add_action('wp_ajax_devdredi_rule_action', function () {
         foreach ($rules as $r) { if ($r['id'] === $target) { $nick = (!empty($r['nickname']) ? $r['nickname'] : 'Rule') . ' copy'; } }
         $rules[] = array('id' => $newid, 'nickname' => $nick, 'priority' => count($rules) + 1);
         // Every write checked: a half-copied rule is removed again, never listed.
-        if (!devdredi_copy_rule_settings($target, $newid) || !devdredi_save_rules($rules)) {
+        if (!devdredi_copy_rule_stopped($target, $newid) || !devdredi_save_rules($rules)) {
             devdredi_db_guard_rebase(); // the undo of the failed step is not refused by that failure
             $undone = devdredi_delete_rule_settings($newid);
             $undone = devdredi_save_rules(array_values(array_filter($rules, function ($r) use ($newid) { return $r['id'] !== $newid; }))) && $undone;
@@ -371,6 +490,7 @@ add_action('wp_ajax_devdredi_import_csv', function () {
     if (!current_user_can('manage_options')) { wp_send_json_error('forbidden', 403); }
     check_ajax_referer('devdredi_io', '_n');
     devdredi_db_guard_begin(); // DESIGN.md 24: the handler answers through devdredi_json_success()
+    if (!devdredi_rules_lock(true)) { wp_send_json_error('another change of the rules is running; nothing was changed, try again'); }
     // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- raw CSV payload; every cell is sanitized below before storage.
     $raw = (isset($_POST['payload']) && is_string($_POST['payload'])) ? wp_unslash($_POST['payload']) : '';
     if (strlen($raw) > 2 * MB_IN_BYTES) { wp_send_json_error('the file is larger than 2 MB; not a redirect list'); }
@@ -402,11 +522,12 @@ add_action('wp_ajax_devdredi_import_csv', function () {
         $rid = devdredi_new_rule_id($ids);
         $ids[] = $rid;
         $new_ids[] = $rid;
-        $rules[] = array('id' => $rid, 'nickname' => sanitize_text_field($row['name']), 'priority' => count($rules) + 1);
+        $rules[] = array('id' => $rid, 'nickname' => devdredi_clean_line($row['name']), 'priority' => count($rules) + 1);
         $ok = devdredi_ability_ws($rid, 'plugin_state', 'stopped');
         $ok = devdredi_ability_ws($rid, 'start_time', 0) && $ok;
         $ok = devdredi_ability_ws($rid, 'what_to_redirect', 'custom_urls') && $ok;
-        $ok = devdredi_ability_ws($rid, 'custom_links_list', sanitize_textarea_field($row['source'])) && $ok;
+        $ok = devdredi_ability_ws($rid, 'custom_links_list', devdredi_clean_text($row['source'])) && $ok;
+        $ok = devdredi_ability_ws($rid, 'old_entries', '') && $ok; // matched exactly, see devdredi_is_old_entry()
         $ok = devdredi_ability_ws($rid, 'redirect_source', 'provided') && $ok;
         $ok = devdredi_ability_ws($rid, 'links_list', $row['destination'] !== '' ? esc_url_raw($row['destination']) : '') && $ok;
         $ok = devdredi_ability_ws($rid, 'redirect_type', $row['method']) && $ok;
@@ -432,6 +553,7 @@ add_action('wp_ajax_devdredi_import', function () {
     if (!current_user_can('manage_options')) { wp_send_json_error('forbidden', 403); }
     check_ajax_referer('devdredi_io', '_n');
     devdredi_db_guard_begin(); // DESIGN.md 24: the handler answers through devdredi_json_success()
+    if (!devdredi_rules_lock(true)) { wp_send_json_error('another change of the rules is running; nothing was changed, try again'); }
     // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- raw JSON import payload; validated + each value sanitized below.
     $raw = (isset($_POST['payload']) && is_string($_POST['payload'])) ? wp_unslash($_POST['payload']) : '';
     if (strlen($raw) > 8 * MB_IN_BYTES) { wp_send_json_error('the file is larger than 8 MB; not a settings export'); }
@@ -449,7 +571,7 @@ add_action('wp_ajax_devdredi_import', function () {
         if (isset($valid_ids[$id])) { wp_send_json_error('duplicate rule id in file: ' . $id); } // two rows would share one rule's settings
         $rules[] = array(
             'id'       => $id,
-            'nickname' => isset($r['nickname']) ? sanitize_text_field($r['nickname']) : '',
+            'nickname' => isset($r['nickname']) ? devdredi_clean_line($r['nickname']) : '',
             'priority' => isset($r['priority']) ? (int) $r['priority'] : (count($rules) + 1),
         );
         $valid_ids[$id] = true;
@@ -467,6 +589,7 @@ add_action('wp_ajax_devdredi_import', function () {
     $excluded = devdredi_io_excluded_suffixes();
     $allowed  = devdredi_rule_editable_defaults(); // the only setting names an import may write
     $allowed['custom_domains'] = array(); // portable too (a serialized list, accepted only as such)
+    $allowed['old_entries'] = ''; // absent in a file from a version before 1.6.1, and that says something
     $writes   = array();
     foreach ($data['settings'] as $name => $val) {
         if (!is_string($name) || !is_scalar($val)) { continue; }
@@ -514,13 +637,15 @@ add_action('wp_ajax_devdredi_import', function () {
     if ($wpdb->query('START TRANSACTION') === false) {
         wp_send_json_error('import failed: the database refused a transaction; nothing was changed');
     }
-    $ok = $wpdb->query("DELETE FROM {$t} WHERE setting_name LIKE 'rule\\_\\_%'") !== false; // wipe all per-rule data (config + stats)
+    $GLOBALS['devdredi_in_txn'] = true;
+    $ok = devdredi_lock_hold() && $wpdb->query("DELETE FROM {$t} WHERE setting_name LIKE 'rule\\_\\_%'") !== false; // wipe all per-rule data (config + stats)
     $ok = $ok && devdredi_raw_update_setting('rm_rules', array_values($rules)) !== false;
     $ok = $ok && devdredi_raw_update_setting('active_rule', $rules[0]['id']) !== false;
     foreach ($writes as $name => $clean) {
         if (!$ok) { break; }
         $ok = devdredi_raw_update_setting($name, $clean) !== false;
     }
+    unset($GLOBALS['devdredi_in_txn']);
     if ($ok && $wpdb->query('COMMIT') === false) {
         $ok = false;
     }
@@ -542,7 +667,9 @@ add_action('wp_ajax_devdredi_import', function () {
         ksort($old_map);
         $now_map = $read_now();
         $restored = true;
-        if ($now_map !== $old_map || devdredi_raw_get_setting('rm_rules', array()) !== $old_index || devdredi_raw_get_setting('active_rule', '') !== $old_active) {
+        if (!devdredi_lock_hold()) {
+            $restored = $now_map === $old_map; // another change runs by now: nothing is put back over it
+        } elseif ($now_map !== $old_map || devdredi_raw_get_setting('rm_rules', array()) !== $old_index || devdredi_raw_get_setting('active_rule', '') !== $old_active) {
             // Anything but the exact old row set: wipe whatever landed and put every old row, the index and the pointer back.
             $restored = $wpdb->query("DELETE FROM {$t} WHERE setting_name LIKE 'rule\\_\\_%'") !== false;
             foreach ((array) $old_rows as $row) {
@@ -679,8 +806,8 @@ function devdredi_sanitize_imported_setting($key, $raw, $default)
     if ($key === 'never_uas')   { return devdredi_never_clean_uas($raw); }
     if ($key === 'never_roles') { return devdredi_never_clean_roles($raw); }
     // Multi-line lists must keep their newlines; every other setting is a single-line value.
-    $multiline = array('links_list', 'custom_links_list', 'selected_links_list', 'page_links_contains', 'referrer_list');
-    return in_array($key, $multiline, true) ? sanitize_textarea_field($raw) : sanitize_text_field($raw);
+    $multiline = array('links_list', 'custom_links_list', 'selected_links_list', 'page_links_contains', 'referrer_list', 'old_entries');
+    return in_array($key, $multiline, true) ? devdredi_clean_text($raw) : sanitize_text_field($raw);
 }
 
 /** Recursively clean an imported array down to sanitized scalars. Anything else is dropped. */
@@ -830,6 +957,14 @@ function devdredi_handle_rule_actions()
     $action = sanitize_text_field(wp_unslash($_GET['rm_rule_action']));
     $target = isset($_GET['rm_rule_id']) ? sanitize_text_field(wp_unslash($_GET['rm_rule_id'])) : '';
     devdredi_db_guard_begin(); // DESIGN.md 24: the redirect below means done only when no query failed
+    if (!devdredi_rules_lock(true)) {
+        wp_die(esc_html__('Another change of the rules is running. Nothing was changed; try again.', 'devdome-redirect-manager'));
+    }
+    $rules = devdredi_get_rules(); // again, now alone: the list read above may be older than the change that just ended
+    $ids = array_map(function ($r) { return $r['id']; }, $rules);
+    if (devdredi_rules_index_unreadable()) {
+        wp_die(esc_html__('The rule list could not be read (database error); nothing was changed.', 'devdome-redirect-manager'));
+    }
 
     if ($action === 'add') {
         $newid = devdredi_new_rule_id($ids);
@@ -852,7 +987,7 @@ function devdredi_handle_rule_actions()
         }
         $rules[] = array('id' => $newid, 'nickname' => $nick, 'priority' => count($rules) + 1);
         // Every write checked: a half-copied rule is removed again, never listed.
-        if (!devdredi_copy_rule_settings($target, $newid) || !devdredi_save_rules($rules)) {
+        if (!devdredi_copy_rule_stopped($target, $newid) || !devdredi_save_rules($rules)) {
             devdredi_db_guard_rebase(); // the undo of the failed step is not refused by that failure
             $undone = devdredi_delete_rule_settings($newid);
             $undone = devdredi_save_rules(array_values(array_filter($rules, function ($r) use ($newid) { return $r['id'] !== $newid; }))) && $undone;
@@ -921,24 +1056,66 @@ function devdredi_settings_page()
     devdredi_db_guard_begin(); // DESIGN.md 24: a page built over a failed query says so (banner printed at the end, lifted to the top)
     devdredi_check_status_and_schedule();
 
-    // The client-side rule switcher posts the rule being edited so Save/Run/Stop/Reset target the
-    // viewed rule even if active_rule in the DB lags behind (e.g. switched without a reload).
-    if (isset($_POST['rm_editing_rule']) && isset($_POST['devdredi_nonce'])
-        && wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['devdredi_nonce'])), 'devdredi_save_settings')) {
-        $edit_id = sanitize_text_field(wp_unslash($_POST['rm_editing_rule']));
-        $valid_ids = array_map(function ($r) { return $r['id']; }, devdredi_get_rules());
-        if (!devdredi_rules_index_unreadable() && in_array($edit_id, $valid_ids, true)) {
-            if (devdredi_raw_update_setting('active_rule', $edit_id) === false) {
-                $GLOBALS['devdredi_write_failed'] = true; // the save block refuses: scoped writes would land on the stale rule
-                $GLOBALS['devdredi_switch_failed'] = true; // Stop and Reset refuse as well
+    // Every button posts the rule it was pressed for. That rule is checked and then pinned for the whole request: the
+    // shared "rule being edited" pointer can move at any time (another tab), and a deleted rule must not turn into another one.
+    $rm_wants = false;
+    foreach (array('devdredi_save', 'devdredi_run', 'devdredi_stop', 'devdredi_reset_stats', 'devdredi_return') as $rm_button) {
+        $rm_wants = $rm_wants || !empty($_POST[$rm_button]);
+    }
+    $rm_refuse = '';
+    $rm_posted = isset($_SERVER['REQUEST_METHOD']) && 'POST' === $_SERVER['REQUEST_METHOD'];
+    if (empty($_POST) && $rm_posted) {
+        $rm_refuse = __('Nothing was saved: the server received an empty form. It is larger than the server accepts (post_max_size); ask your host to raise the limit.', 'devdome-redirect-manager');
+    } elseif ($rm_wants) {
+        check_admin_referer('devdredi_save_settings', 'devdredi_nonce');
+        $edit_id = isset($_POST['rm_editing_rule']) ? sanitize_text_field(wp_unslash($_POST['rm_editing_rule'])) : '';
+        if (!devdredi_rules_lock(true)) {
+            $rm_refuse = __('Nothing was changed: another change of the rules is running. Go back and try again.', 'devdome-redirect-manager');
+        } else {
+            $rm_rules_now = devdredi_get_rules();
+            $valid_ids = array_map(function ($r) { return $r['id']; }, $rm_rules_now);
+            if (devdredi_rules_index_unreadable()) {
+                $rm_refuse = __('The rule list could not be read (database error); nothing was changed. Reload and try again.', 'devdome-redirect-manager');
+            } elseif (!in_array($edit_id, $valid_ids, true)) {
+                $rm_refuse = __('Nothing was changed: the rule you were editing does not exist any more. It was deleted after you opened this page. To copy what you typed, go back in your browser.', 'devdome-redirect-manager');
+            } else {
+                $GLOBALS['devdredi_rule'] = $edit_id;
+                if (devdredi_raw_update_setting('active_rule', $edit_id) === false) {
+                    $GLOBALS['devdredi_write_failed'] = true; // the save block refuses
+                    $GLOBALS['devdredi_switch_failed'] = true; // Stop and Reset refuse as well
+                }
             }
         }
+    } elseif ($rm_posted && isset($_GET['rm_form']) && empty($_POST['devdredi_purge_cache'])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended,WordPress.Security.NonceVerification.Missing -- our form without its button: nothing is done, the screen says so
+        $rm_refuse = __('Nothing was saved: the server received only a part of this form. Reload the page and try again. If it keeps happening, a security plugin or a server limit (max_input_vars) cuts the request: ask your host.', 'devdome-redirect-manager');
+    }
+    if ($rm_refuse === '' && (!empty($_POST['devdredi_save']) || !empty($_POST['devdredi_run']))) {
+        // Only a COMPLETE form is saved: a cut-off one looks like emptied lists and switched-off options.
+        if (!devdredi_form_is_whole()) {
+            $rm_refuse = __('Nothing was saved: the server received only a part of this form. Reload the page and try again. If it keeps happening, a security plugin or a server limit (max_input_vars) cuts the request: ask your host.', 'devdome-redirect-manager');
+        } elseif (empty($GLOBALS['devdredi_switch_failed'])) {
+            $rm_mark = devdredi_rule_editable_settings($edit_id);
+            $GLOBALS['devdredi_rule'] = $edit_id;
+            if (!isset($_POST['rm_rule_mark']) || !hash_equals($rm_mark['_mark'], sanitize_text_field(wp_unslash($_POST['rm_rule_mark'])))
+                // the order is sent only after a drag, and then it was dragged from the order the page showed
+                || (devdredi_posted('rule_order') !== '' && devdredi_posted('rm_order_was') !== devdredi_order_text($rm_rules_now))) {
+                $rm_refuse = 'stale';
+            }
+        }
+    }
+    if ($rm_refuse === 'stale') {
+        devdredi_print_stale_notice($rm_mark['_mark'], devdredi_order_text($rm_rules_now));
+    } elseif ($rm_refuse !== '') {
+        echo '<div class="error inline" id="dd-save-refused"><p>' . esc_html($rm_refuse) . '</p></div>';
+    }
+    if ($rm_refuse !== '') {
+        $rm_wants = false;
     }
 
     $Post = false;
     
     // A purge-only POST (devdredi_purge_cache) never enters the save block: with the form fields absent it would reset the rule.
-    if (isset($_POST['devdredi_save']) || isset($_POST['devdredi_run'])) {
+    if ($rm_wants && (isset($_POST['devdredi_save']) || isset($_POST['devdredi_run']))) {
         
         if (isset($_POST['devdredi_nonce'])) {
             $nonce_check = check_admin_referer('devdredi_save_settings', 'devdredi_nonce');
@@ -961,22 +1138,22 @@ function devdredi_settings_page()
         echo '<div class="error"><p>' . esc_html__('The rule to edit could not be selected (database write failed); nothing was saved. Reload and try again.', 'devdome-redirect-manager') . '</p></div>';
         $Post = false;
     }
-    $save_snapshot = null;
     if ($Post && ($rm_rules_verified = devdredi_admin_index_readable()) !== false) {
 
         // Rule metadata: nickname of the active rule + drag order (priorities).
         $rm_rules_save = $rm_rules_verified;
         unset($GLOBALS['devdredi_read_failed']);
-        $rm_active_save = devdredi_raw_get_setting('active_rule', $rm_rules_save[0]['id']);
-        // Atomic save (1.5.7): every row of the rule is copied before the first write; a failed write puts the copy back,
-        // so visitors never meet a half-changed running rule.
-        $save_snapshot = empty($GLOBALS['devdredi_read_failed']) ? devdredi_ability_snapshot_rule($rm_active_save) : null;
-        if ($save_snapshot === null) {
+        $rm_active_save = $edit_id;
+        $rm_old_lists = devdredi_old_entry_lists($rm_active_save);
+        if (!empty($GLOBALS['devdredi_read_failed'])) {
             $GLOBALS['devdredi_write_failed'] = true;
             echo '<div class="error"><p>' . esc_html__('The rule could not be read (database error); nothing was saved. Reload and try again.', 'devdome-redirect-manager') . '</p></div>';
         } else {
+        // Atomic save: everything below is collected and published in one go, so visitors never meet a half-changed running rule.
+        devdredi_buffer_begin();
         if (isset($_POST['rule_nickname'])) {
-            $nick = sanitize_text_field(wp_unslash($_POST['rule_nickname']));
+            $nick_typed = isset($_POST['dd_nick_input']) ? devdredi_posted('dd_nick_input') : devdredi_posted('rule_nickname'); // the visible field, also without the page's script
+            $nick = trim(devdredi_clean_line($nick_typed));
             foreach ($rm_rules_save as &$r) {
                 if ($r['id'] === $rm_active_save) { $r['nickname'] = $nick; }
             }
@@ -1004,6 +1181,7 @@ function devdredi_settings_page()
             break;
         }
 
+        $adjusted = array(); // what is stored differently from what was typed: said next to "Settings saved!", never silent
         $old_run_mode = devdredi_get_setting('run_mode', 'unlimited');
         $run_mode = isset($_POST['run_mode']) ? sanitize_text_field(wp_unslash($_POST['run_mode'])) : 'unlimited';
         if (!in_array($run_mode, array('unlimited', 'set_time'), true)) {
@@ -1020,7 +1198,7 @@ function devdredi_settings_page()
         // Campaign date range (optional). Keep only valid YYYY-MM-DD, else blank.
         foreach (array('schedule_start_date', 'schedule_end_date') as $dk) {
             $dv = isset($_POST[$dk]) ? sanitize_text_field(wp_unslash($_POST[$dk])) : '';
-            if ($dv !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $dv)) { $dv = ''; }
+            if ($dv !== '' && (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $dv, $ymd) || !checkdate((int) $ymd[2], (int) $ymd[3], (int) $ymd[1]))) { $dv = ''; }
             devdredi_update_setting($dk, $dv);
         }
 
@@ -1069,8 +1247,12 @@ function devdredi_settings_page()
         devdredi_update_setting('what_to_redirect', $what_to_redirect);
 
         // Referring websites (1.5.0): one entry per line, cleaned to a host or a word (engine devdredi_referrer_list).
-        $referrer_raw = isset($_POST['referrer_list']) ? sanitize_textarea_field(wp_unslash($_POST['referrer_list'])) : '';
-        devdredi_update_setting('referrer_list', implode("\n", devdredi_referrer_list($referrer_raw)));
+        $referrer_lines = devdredi_posted_lines('referrer_list', 'dd_ref_input');
+        $referrer_ok = function ($line) { // the same cleaning as devdredi_referrer_list(); a line that would lose a letter in it is no address
+            $e = preg_replace(array('#^[a-z][a-z0-9+.-]*://#', '#[/?\#].*$#', '#^www\.#'), '', strtolower(trim($line)));
+            return trim($e, '.') !== '' && !preg_match('/[^a-z0-9.\-]/', $e);
+        };
+        devdredi_update_setting('referrer_list', implode("\n", devdredi_referrer_list(implode("\n", array_filter($referrer_lines, $referrer_ok)))));
         // "Only on selected pages": the picked URLs are the URLs To Redirect picker's list (selected_links_list).
         devdredi_update_setting('referrer_only_selected', isset($_POST['referrer_only_selected']) ? 1 : 0);
         devdredi_update_setting('referrer_utm_scan', isset($_POST['referrer_utm_scan']) ? 1 : 0);
@@ -1087,12 +1269,12 @@ function devdredi_settings_page()
             devdredi_set_custom_domains($cd_list_raw);
         } else {
         }
-        $links_list_raw = isset($_POST['links_list']) ? trim(sanitize_textarea_field(wp_unslash($_POST['links_list']))) : '';
-        $links_array = array_filter(array_map('trim', explode("\n", $links_list_raw)));
+        $links_typed = devdredi_posted_lines('links_list', 'dd_prov_input');
+        $links_array = array_values(array_unique(array_filter($links_typed, function ($line) { return devdredi_is_destination($line) && devdredi_clean_line($line) === $line; })));
         $links_list = implode("\n", $links_array);
         devdredi_update_setting('links_list', $links_list);
 
-        $selected_list_raw = isset($_POST['selected_links_list']) ? trim(sanitize_textarea_field(wp_unslash($_POST['selected_links_list']))) : '';
+        $selected_list_raw = trim(devdredi_clean_text(devdredi_posted('selected_links_list')));
         $selected_array = array_filter(array_map('trim', explode("\n", $selected_list_raw)));
         $selected_links_list = implode("\n", $selected_array);
         devdredi_update_setting('selected_links_list', $selected_links_list);
@@ -1117,16 +1299,19 @@ function devdredi_settings_page()
         }
         devdredi_update_setting('selected_links_meta', wp_json_encode($meta_clean));
 
-        $custom_list_raw = isset($_POST['custom_links_list']) ? trim(sanitize_textarea_field(wp_unslash($_POST['custom_links_list']))) : '';
+        $custom_typed = devdredi_posted_lines('custom_links_list', 'dd_custom_input');
+        $custom_bad = 0;
+        $custom_stored = array_map('trim', explode("\n", (string) devdredi_get_setting('custom_links_list', ''))); // with its host, as a CSV import stored it: a save of something else never widens the rule
         // Pattern items (1.5.10: ^regex, * wildcard) are kept as typed when they compile; a plain line is normalised as before.
         $custom_array = array();
         $GLOBALS['devdredi_bad_patterns'] = 0;
-        foreach (array_map('trim', explode("\n", $custom_list_raw)) as $custom_line) {
-            if ($custom_line === '') {
+        foreach ($custom_typed as $custom_line) {
+            if (in_array($custom_line, $custom_stored, true)) {
+                $custom_array[] = $custom_line;
                 continue;
             }
             if (devdredi_pattern_kind($custom_line) !== 'plain') {
-                if (devdredi_pattern_valid($custom_line) && !preg_match('/\s/', $custom_line)) {
+                if (devdredi_pattern_valid($custom_line) && !preg_match('/\s/', $custom_line) && devdredi_clean_line($custom_line) === $custom_line) {
                     $custom_array[] = $custom_line;
                 } else {
                     $GLOBALS['devdredi_bad_patterns']++;
@@ -1134,30 +1319,48 @@ function devdredi_settings_page()
                 continue;
             }
             $custom_norm = devdredi_normalize_path($custom_line);
-            if ($custom_norm !== '') {
+            if ($custom_norm !== '' && devdredi_clean_line($custom_norm) === $custom_norm) {
                 $custom_array[] = $custom_norm;
+            } else {
+                $custom_bad++;
             }
         }
         $custom_links_list = implode("\n", array_unique($custom_array));
         devdredi_update_setting('custom_links_list', $custom_links_list);
 
-        $transit_domain = isset($_POST['transit_domain']) ? strtolower(trim(sanitize_text_field(wp_unslash($_POST['transit_domain'])))) : '';
-        $transit_domain = preg_replace('#^[a-z][a-z0-9+.-]*://#i', '', $transit_domain);
-        $transit_domain = preg_replace('#^www\.#i', '', $transit_domain);
-        $transit_domain = preg_replace('~[/?\#].*$~', '', $transit_domain);
-        if ($transit_domain !== '' && !preg_match('/^([a-z0-9](-?[a-z0-9])*\.)+[a-z]{2,}$/', $transit_domain)) {
-            $transit_domain = '';
-        }
-        // The site's own domain as the transit domain sends every visitor back to the same address, without end.
-        if ($transit_domain !== '' && $transit_domain === preg_replace('#^www\.#i', '', strtolower((string) wp_parse_url(home_url(), PHP_URL_HOST)))) {
-            $transit_domain = '';
-        }
+        // What is typed wins over what was stored; when it is not valid the stored one stays.
+        $transit_clean = function ($typed) {
+            $host = preg_replace('#^[a-z][a-z0-9+.-]*://#i', '', strtolower($typed));
+            $host = preg_replace('#^www\.#i', '', $host);
+            $host = preg_replace('~[/?\#].*$~', '', $host);
+            // The site's own domain as the transit domain sends every visitor back to the same address, without end.
+            return preg_match('/^([a-z0-9](-?[a-z0-9])*\.)+[a-z]{2,}$/', $host) && $host !== preg_replace('#^www\.#i', '', strtolower((string) wp_parse_url(home_url(), PHP_URL_HOST))) ? $host : '';
+        };
+        $transit_typed = trim(devdredi_posted('dd_transit_input')) !== '' ? trim(devdredi_posted('dd_transit_input')) : trim(devdredi_posted('transit_domain'));
+        $transit_ok = $transit_clean($transit_typed);
+        $transit_domain = $transit_ok !== '' ? $transit_ok : $transit_clean(trim(devdredi_posted('transit_domain')));
         devdredi_update_setting('transit_domain', $transit_domain);
 
         $redirect_source = isset($_POST['redirect_source']) ? sanitize_text_field(wp_unslash($_POST['redirect_source'])) : 'provided';
         if (!in_array($redirect_source, array('provided', 'found', 'transit'), true)) { $redirect_source = 'provided'; }
         devdredi_update_setting('redirect_source', $redirect_source);
-        devdredi_update_setting('page_links_contains', isset($_POST['page_links_contains']) ? sanitize_textarea_field(wp_unslash($_POST['page_links_contains'])) : '');
+        // "part of a link|2": the part, and which matching link on the page. A part with a space or a | cannot be stored.
+        $found_list = array();
+        $found_bad = 0;
+        foreach (devdredi_posted_lines('page_links_contains', 'dd_plc_input') as $line) {
+            if (!preg_match('/^([^\s|]+)(?:\|(-?[\d.]*))?$/', $line, $bits) || devdredi_clean_line($line) !== $line) {
+                $found_bad++;
+                continue;
+            }
+            $nth = isset($bits[2]) ? (int) $bits[2] : 1;
+            if ($nth < 1 || (isset($bits[2]) && (string) $nth !== $bits[2])) {
+                $adjusted[] = sprintf('Find Links/Buttons Containing, %1$s: "%2$s" is not a link number, saved as %3$d.', $bits[1], isset($bits[2]) ? $bits[2] : '', max(1, $nth));
+            }
+            if (!isset($found_list[$bits[1]])) {
+                $found_list[$bits[1]] = $bits[1] . '|' . max(1, $nth);
+            }
+        }
+        devdredi_update_setting('page_links_contains', implode("\n", $found_list));
 
 
 
@@ -1174,11 +1377,21 @@ function devdredi_settings_page()
 
         $same_tab_delay_min = isset($_POST['same_tab_delay_min']) ? max(0, floatval($_POST['same_tab_delay_min'])) : 0;
         $same_tab_delay_max = isset($_POST['same_tab_delay_max']) ? max(0, floatval($_POST['same_tab_delay_max'])) : 0;
+        // "Instant" counts, whatever the hidden fields still hold: the screen keeps them, so switching back loses nothing.
+        $same_tab_instant = isset($_POST['same_tab_delay_mode']) && 'instant' === $_POST['same_tab_delay_mode'];
+        $kept = array( // see devdredi_shown_numbers()
+            'same_tab_delay_min' => $same_tab_delay_min, 'same_tab_delay_max' => $same_tab_delay_max, 'same_tab_require_click' => isset($_POST['same_tab_require_click']) ? 1 : 0,
+            'open_mode' => ($redirect_type === 'js' ? $open_mode : devdredi_posted('open_mode_kept')) === 'new_tab' ? 'new_tab' : 'same_tab',
+        );
+        if ($same_tab_instant) { $same_tab_delay_min = 0; $same_tab_delay_max = 0; }
         devdredi_update_setting('same_tab_delay_min', $same_tab_delay_min);
         devdredi_update_setting('same_tab_delay_max', $same_tab_delay_max);
 
         $new_tab_delay_min = isset($_POST['new_tab_delay_min']) ? max(0, floatval($_POST['new_tab_delay_min'])) : 0;
         $new_tab_delay_max = isset($_POST['new_tab_delay_max']) ? max(0, floatval($_POST['new_tab_delay_max'])) : 0;
+        $new_tab_instant = isset($_POST['new_tab_delay_mode']) && 'instant' === $_POST['new_tab_delay_mode'];
+        $kept += array('new_tab_delay_min' => $new_tab_delay_min, 'new_tab_delay_max' => $new_tab_delay_max);
+        if ($new_tab_instant) { $new_tab_delay_min = 0; $new_tab_delay_max = 0; }
         devdredi_update_setting('new_tab_delay_min', $new_tab_delay_min);
         devdredi_update_setting('new_tab_delay_max', $new_tab_delay_max);
 
@@ -1196,7 +1409,7 @@ function devdredi_settings_page()
 
 
         
-        $same_tab_require_click = isset($_POST['same_tab_require_click']) ? 1 : 0;
+        $same_tab_require_click = isset($_POST['same_tab_require_click']) && !$same_tab_instant ? 1 : 0;
         devdredi_update_setting('same_tab_require_click', $same_tab_require_click);
 
         // After Click Delay (same tab): optional, random range, each value capped at 4s
@@ -1236,6 +1449,15 @@ function devdredi_settings_page()
             $enabled = !empty($_POST["specific_time_{$i}_enable"]);
             $start = isset($_POST["specific_time_{$i}_start"]) ? sanitize_text_field(wp_unslash($_POST["specific_time_{$i}_start"])) : '00:00';
             $end = isset($_POST["specific_time_{$i}_end"]) ? sanitize_text_field(wp_unslash($_POST["specific_time_{$i}_end"])) : '23:59';
+            // An empty or half-typed time used to be stored empty and ran as 00:00 without a word.
+            if (!preg_match('/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/', $start)) {
+                $adjusted[] = sprintf('Interval %1$d start time: not a complete time, saved as %2$s.', $i, '00:00');
+                $start = '00:00';
+            }
+            if (!preg_match('/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/', $end)) {
+                $adjusted[] = sprintf('Interval %1$d end time: not a complete time, saved as %2$s.', $i, '23:59');
+                $end = '23:59';
+            }
             $specific_times[] = [
                 'enable' => $enabled ? 1 : 0,
                 'start' => $start,
@@ -1261,6 +1483,16 @@ function devdredi_settings_page()
         $revisit_unit_mult = ($revisit_delay_unit === 'days') ? 1440 : (($revisit_delay_unit === 'hours') ? 60 : 1);
         $revisit_delay = $revisit_delay_raw * $revisit_unit_mult; // stored in minutes for the engine
 
+        $kept += array('open_on_every' => $open_on_every, 'revisit_delay' => $revisit_delay_raw, 'rf_matchby' => devdredi_posted('rf_matchby') === 'ip_ua' ? 'ip_ua' : 'ip');
+        devdredi_update_setting('kept_numbers', $kept);
+
+        // "Once" has no second time; its number is kept beside the setting.
+        $rf_freq_typed = isset($_POST['rf_freq']) ? sanitize_key(wp_unslash($_POST['rf_freq'])) : '';
+        if ($rf_freq_typed === 'once') {
+            $revisit_delay = 0;
+        } elseif ($rf_freq_typed === 'window' && $run_once !== 'never' && $revisit_delay === 0) {
+            $adjusted[] = 'Delay Before Redirecting Again: without a delay of 1 or more each visitor is redirected once only, so it was saved that way.';
+        }
         if ($run_once === 'never') {
             $open_on_every = 1;
             $revisit_delay = 0;
@@ -1282,18 +1514,9 @@ function devdredi_settings_page()
         devdredi_update_setting('search_disallow', isset($_POST['search_disallow']) ? 1 : 0);
         // DevDome Analytics click reports (1.5.7): the consent switch. Off drops the cached hop token; on fetches it here, off the visitor path.
         $analytics_report_new = isset($_POST['analytics_report']) ? 1 : 0;
-        $analytics_consent_saved = devdredi_update_setting('analytics_report', $analytics_report_new);
-        if ($analytics_report_new) {
-            // The fetch carries the site identity: only after the consent row really landed, with the account connected and the
-            // Analytics plugin's outbound switch not off (Codex r2).
-            if ($analytics_consent_saved !== false && empty($GLOBALS['devdredi_write_failed']) && devdredi_analytics_identity() !== null && !devdredi_analytics_outbound_blocked()) {
-                devdredi_hop_config(true);
-            }
-        } else {
-            devdredi_hop_config_clear();
-        }
+        devdredi_update_setting('analytics_report', $analytics_report_new);
         devdredi_update_setting('never_ips', devdredi_never_clean_ips(isset($_POST['never_ips']) ? sanitize_textarea_field(wp_unslash($_POST['never_ips'])) : ''));
-        devdredi_update_setting('never_uas', devdredi_never_clean_uas(isset($_POST['never_uas']) ? sanitize_textarea_field(wp_unslash($_POST['never_uas'])) : ''));
+        devdredi_update_setting('never_uas', devdredi_never_clean_uas(devdredi_posted('never_uas')));
         devdredi_update_setting('never_roles', devdredi_never_clean_roles(isset($_POST['never_roles']) && is_array($_POST['never_roles']) ? array_map('sanitize_key', wp_unslash($_POST['never_roles'])) : array()));
         devdredi_update_setting('visitor_check', isset($_POST['visitor_check']) ? 1 : 0);
         // Daily Redirect Limit (1.5.4): two whole numbers, capped, lower never above upper; a changed range re-picks today's limit.
@@ -1320,20 +1543,124 @@ function devdredi_settings_page()
         }
         devdredi_update_setting('fallback_mode', $fallback_mode);
 
-        $fallback_url = isset($_POST['fallback_url']) ? esc_url_raw(wp_unslash($_POST['fallback_url']), array('http', 'https')) : '';
+        $fallback_clean = function ($typed) {
+            if ($typed !== '' && !preg_match('#^[a-z][a-z0-9+.-]*:#i', $typed)) {
+                $typed = 'https://' . ltrim($typed, '/'); // what the Add button does too
+            }
+            $url = esc_url_raw($typed, array('http', 'https'));
+            return array($typed, $url !== '' && devdredi_is_destination($typed, true) && devdredi_is_destination($url, true) ? $url : '');
+        };
+        list($fallback_typed, $fallback_ok) = $fallback_clean(trim(devdredi_posted('dd_bypass_input')) !== '' ? trim(devdredi_posted('dd_bypass_input')) : trim(devdredi_posted('fallback_url')));
+        $fallback_url = $fallback_ok;
+        if ($fallback_url === '') { // what was stored stays when the typed one is not valid
+            list(, $fallback_url) = $fallback_clean(trim(devdredi_posted('fallback_url')));
+        }
         devdredi_update_setting('fallback_url', $fallback_url);
 
+        // Numbers: typed value against the stored one. A field of an option that is not chosen can hold a wrong value too.
+        $number_fields = array(
+            'same_tab_delay_min' => array('Same tab delay, from', $same_tab_delay_min),
+            'same_tab_delay_max' => array('Same tab delay, to', $same_tab_delay_max),
+            'new_tab_delay_min' => array('New tab delay, from', $new_tab_delay_min),
+            'new_tab_delay_max' => array('New tab delay, to', $new_tab_delay_max),
+            'same_tab_after_click_min' => array('Same tab delay after the click, from', $same_tab_after_click_min),
+            'same_tab_after_click_max' => array('Same tab delay after the click, to', $same_tab_after_click_max),
+            'after_click_min' => array('New tab delay after the click, from', $after_click_min),
+            'after_click_max' => array('New tab delay after the click, to', $after_click_max),
+            'run_time_days' => array('Run Time, days', $run_time_days),
+            'run_time_hours' => array('Run Time, hours', $run_time_hours),
+            'run_time_minutes' => array('Run Time, minutes', $run_time_minutes),
+            'daily_limit_min' => array('Daily Redirect Limit, from', $daily_limit_min),
+            'daily_limit_max' => array('Daily Redirect Limit, to', $daily_limit_max),
+        );
+        foreach (array('open_on_every' => 'Redirect On N-th User', 'revisit_delay' => 'Delay Before Redirecting Again', 'same_tab_delay_min' => 'Same tab delay, from', 'same_tab_delay_max' => 'Same tab delay, to', 'new_tab_delay_min' => 'New tab delay, from', 'new_tab_delay_max' => 'New tab delay, to') as $field => $about) {
+            $number_fields[$field] = array($about, $kept[$field]); // the number of an option that is not in use is kept as typed too
+        }
+        foreach ($number_fields as $field => $about) {
+            $typed = isset($_POST[$field]) ? trim(sanitize_text_field(wp_unslash($_POST[$field]))) : (string) $about[1];
+            if (abs((float) $typed - (float) $about[1]) > 0.0000001) {
+                $adjusted[] = sprintf('%1$s: "%2$s" is not possible here, saved as %3$s.', $about[0], $typed, (string) $about[1]);
+            }
+        }
+        foreach (array(
+            'schedule_timezone' => array('Timezone', devdredi_posted('schedule_timezone'), $schedule_timezone),
+            'schedule_start_date' => array('Campaign start date', devdredi_posted('schedule_start_date'), devdredi_get_setting('schedule_start_date', '')),
+            'schedule_end_date' => array('Campaign end date', devdredi_posted('schedule_end_date'), devdredi_get_setting('schedule_end_date', '')),
+            'transit_domain' => array('Transit domain', $transit_typed, $transit_ok),
+            'fallback_url' => array('Bypass link', $fallback_typed, $fallback_ok),
+        ) as $field => $about) {
+            $typed = trim((string) $about[1]);
+            if ($typed !== '' && (string) $about[2] === '') {
+                $adjusted[] = sprintf('%1$s: "%2$s" is not valid here and was not saved.', $about[0], $typed);
+            } elseif ($field === 'fallback_url' && $typed !== '' && $typed !== $fallback_url) {
+                $adjusted[] = sprintf('%1$s: "%2$s" holds characters a web address cannot have, saved as %3$s.', $about[0], $typed, $fallback_url);
+            }
+        }
+        if (isset($nick) && $nick !== $nick_typed) {
+            $adjusted[] = 'Rule nickname: saved as plain text, without its HTML, double spaces or spaces at the ends.';
+        }
+        $run_time_shown = array(intdiv($total_minutes, 1440), intdiv($total_minutes, 60) % 24, $total_minutes % 60);
+        if (array($run_time_days, $run_time_hours, $run_time_minutes) !== $run_time_shown) {
+            $adjusted[] = vsprintf('Run Time: the same length is shown as %1$d days, %2$d hours, %3$d minutes.', $run_time_shown);
+        }
+        $bad_lines = array(
+            'Custom URLs' => $custom_bad + (int) $GLOBALS['devdredi_bad_patterns'],
+            'Destination URLs (a full web address, not a path)' => count(array_filter($links_typed, function ($line) { return !devdredi_is_destination($line) || devdredi_clean_line($line) !== $line; })),
+            'Find Links/Buttons Containing' => $found_bad,
+            'Referring Websites' => count($referrer_lines) - count(array_filter($referrer_lines, $referrer_ok)),
+        );
+        $split = function ($text) { return array_filter(array_map('trim', (array) preg_split('/[\n,]+/', $text)), 'strlen'); };
+        $ips_typed = $split(devdredi_posted('never_ips'));
+        $bad_lines['Excluded IP Addresses'] = count($ips_typed) - count(array_filter($ips_typed, function ($line) { return devdredi_never_clean_ip_entry($line) !== ''; }));
+        $uas_typed = array_filter(array_map('trim', explode("\n", devdredi_posted('never_uas'))), 'strlen');
+        $bad_lines['Excluded Browser Strings (5 to 300 characters each)'] = count($uas_typed) - count(array_filter($uas_typed, function ($line) { return devdredi_never_clean_uas($line) !== ''; }));
+        foreach ($bad_lines as $about => $wrong) {
+            if ($wrong > 0) {
+                $adjusted[] = sprintf('%1$s: lines that are not valid and were not saved: %2$d.', $about, $wrong);
+            }
+        }
+        // The two lists have a limit: what is past it is said too.
+        $over = count(array_unique(array_filter(array_map('devdredi_never_clean_ip_entry', $ips_typed), 'strlen'))) - 500;
+        if ($over > 0) {
+            $adjusted[] = sprintf('Excluded IP Addresses: the list holds 500 entries. The last %d were not saved.', $over);
+        }
+        $over = count(array_unique(array_filter(array_map('devdredi_never_clean_uas', $uas_typed), 'strlen'))) - 200;
+        if ($over > 0) {
+            $adjusted[] = sprintf('Excluded Browser Strings: the list holds 200 entries. The last %d were not saved.', $over);
+        }
+        foreach ($uas_typed as $line) {
+            $kept = devdredi_never_clean_uas($line);
+            if ($kept !== '' && $kept !== $line) {
+                $adjusted[] = sprintf('Excluded Browser Strings: "%1$s" was saved as "%2$s".', $line, $kept);
+            }
+        }
+
+        devdredi_keep_old_entries($rm_active_save, $rm_old_lists);
         } while (false);
-        if (!empty($GLOBALS['devdredi_write_failed']) || !empty($GLOBALS['devdredi_read_failed'])) {
-            // Put the rule back exactly as it was. The undo is not refused by the failure it undoes.
-            devdredi_db_guard_rebase();
-            $put_back = devdredi_ability_restore_rule($rm_active_save, $save_snapshot, $rm_rules_verified);
+        $rm_stored = devdredi_buffer_commit();
+        if (!$rm_stored) {
             $GLOBALS['devdredi_write_failed'] = true; // Run stays blocked either way
-            echo '<div class="error"><p>' . esc_html($put_back
+            echo '<div class="error"><p>' . esc_html($rm_stored === false
                 ? __('The settings could not be saved (database error); the rule was put back as it was and nothing changed.', 'devdome-redirect-manager')
                 : __('The settings could not be saved (database error) AND the rule could not be put back exactly as it was; reload the rule and check its settings before running it.', 'devdome-redirect-manager')) . '</p></div>';
         } else {
+            if ($analytics_report_new) {
+                // The fetch carries the site identity: only after the consent row really landed, with the account connected and
+                // the Analytics plugin's outbound switch not off (Codex r2).
+                if (devdredi_analytics_identity() !== null && !devdredi_analytics_outbound_blocked()) {
+                    devdredi_hop_config(true);
+                }
+            } else {
+                devdredi_hop_config_clear();
+            }
             echo '<div class="updated"><p>Settings saved!</p></div>';
+            if (!empty($adjusted)) {
+                echo '<div class="error" id="dd-save-adjusted"><p><strong>Saved, but not everything as you typed it:</strong></p><ul style="list-style:disc;margin:0 0 10px 22px;">';
+                foreach ($adjusted as $line) {
+                    echo '<li>' . esc_html($line) . '</li>';
+                }
+                echo '</ul></div>';
+            }
         }
         } // the rule was readable and copied before the first write
 
@@ -1350,7 +1677,7 @@ function devdredi_settings_page()
         }
     }
 
-    if (!empty($_POST['devdredi_run'])) {
+    if ($rm_wants && !empty($_POST['devdredi_run'])) {
         check_admin_referer('devdredi_save_settings', 'devdredi_nonce');
         if (!empty($GLOBALS['devdredi_write_failed']) || !empty($GLOBALS['devdredi_read_failed'])) {
             // A half-saved rule must not go live: the error notice above says what to check.
@@ -1379,7 +1706,7 @@ function devdredi_settings_page()
         }
     }
 
-    if (!empty($_POST['devdredi_stop'])) {
+    if ($rm_wants && !empty($_POST['devdredi_stop'])) {
         check_admin_referer('devdredi_save_settings', 'devdredi_nonce');
         if (!empty($GLOBALS['devdredi_switch_failed']) || devdredi_update_setting('plugin_state', 'stopped') === false || (string) devdredi_get_setting('plugin_state', 'running') !== 'stopped') {
             echo '<div class="error"><p>' . esc_html__('The rule could NOT be stopped (database write failed); it is still running.', 'devdome-redirect-manager') . '</p></div>';
@@ -1403,7 +1730,7 @@ function devdredi_settings_page()
         }
     }
 
-    if (!empty($_POST['devdredi_reset_stats'])) {
+    if ($rm_wants && !empty($_POST['devdredi_reset_stats'])) {
         check_admin_referer('devdredi_save_settings', 'devdredi_nonce');
 
         if (!empty($GLOBALS['devdredi_switch_failed']) || devdredi_reset_stats() === false) {
@@ -1420,7 +1747,7 @@ function devdredi_settings_page()
         }
     }
 
-    if (!empty($_POST['devdredi_return'])) {
+    if ($rm_wants && !empty($_POST['devdredi_return'])) {
         check_admin_referer('devdredi_save_settings', 'devdredi_nonce');
         // The reset is bound to the rule the screen asked for (1.5.7, Codex 1.5.4 r1): a failed switch or an unreadable
         // pointer used to reset whichever rule the stale pointer named.
@@ -1517,6 +1844,21 @@ function devdredi_settings_page()
         $GLOBALS['devdredi_rule'] = $return_prev_rule;
         }
     }
+    unset($GLOBALS['devdredi_rule']); // the pin of the change ends here
+    devdredi_rules_lock(false);
+
+    // The page shows one rule as it is at one moment: the fields, the rule id and the mark Save compares. The shared
+    // "rule being edited" pointer can move while the page is built, so it is read once.
+    devdredi_page_rows(true);
+    $rm_rules = devdredi_get_rules();
+    $rm_ids = array_map(function ($r) { return $r['id']; }, $rm_rules);
+    $rm_active = isset($edit_id) && in_array($edit_id, $rm_ids, true) ? $edit_id : devdredi_raw_get_setting('active_rule', $rm_ids[0]);
+    if (!in_array($rm_active, $rm_ids, true)) {
+        $rm_active = $rm_ids[0];
+    }
+    $GLOBALS['devdredi_rule'] = $rm_active;
+    $rm_now = devdredi_rule_editable_settings($rm_active);
+    $rm_show = $rm_now['_show'];
 
 
 
@@ -1530,8 +1872,6 @@ function devdredi_settings_page()
     $selected_links_list = devdredi_get_setting('selected_links_list', '');
     $selected_links_meta = devdredi_get_setting('selected_links_meta', '');
     $custom_links_list = devdredi_get_setting('custom_links_list', '');
-    $open_on_every = (int) devdredi_get_setting('open_on_every', 1);
-    $revisit_delay = (int) devdredi_get_setting('revisit_delay', 0);
     $allowed_countries = devdredi_get_setting('geo_filter_country_codes', '');
     $geo_filter_mode = devdredi_get_setting('geo_filter_mode', 'whitelist');
     // Each mode keeps its own list. Migrate the old shared value into the whitelist on first load.
@@ -1541,14 +1881,9 @@ function devdredi_settings_page()
     $descending_seed = (int) devdredi_get_setting('descending_seed', 0);
 
     $open_mode = devdredi_get_setting('open_mode', 'same_tab');
-    $same_tab_delay_min = (float) devdredi_get_setting('same_tab_delay_min', 0);
-    $same_tab_delay_max = (float) devdredi_get_setting('same_tab_delay_max', 0);
-    $new_tab_delay_min = (float) devdredi_get_setting('new_tab_delay_min', 0);
-    $new_tab_delay_max = (float) devdredi_get_setting('new_tab_delay_max', 0);
     $after_click_enabled = (int) devdredi_get_setting('after_click_enabled', 0);
     $after_click_min = (float) devdredi_get_setting('after_click_min', 0);
     $after_click_max = (float) devdredi_get_setting('after_click_max', 0);
-    $same_tab_require_click = (int) devdredi_get_setting('same_tab_require_click', 0);
     $same_tab_after_click_enabled = (int) devdredi_get_setting('same_tab_after_click_enabled', 0);
     $same_tab_after_click_min = (float) devdredi_get_setting('same_tab_after_click_min', 0);
     $same_tab_after_click_max = (float) devdredi_get_setting('same_tab_after_click_max', 0);
@@ -1570,15 +1905,12 @@ function devdredi_settings_page()
     $daily_limit_max = (int) devdredi_get_setting('daily_limit_max', 0);
     $plugin_state = devdredi_get_setting('plugin_state', 'stopped');
 
-    if ($run_once === 'never') {
-        $open_on_every = 1;
-        $revisit_delay = 0;
-    }
-
-    $revisit_delay_unit = devdredi_get_setting('revisit_delay_unit', 'minutes');
-    if (!in_array($revisit_delay_unit, array('minutes', 'hours', 'days'), true)) { $revisit_delay_unit = 'minutes'; }
-    $revisit_unit_mult = ($revisit_delay_unit === 'days') ? 1440 : (($revisit_delay_unit === 'hours') ? 60 : 1);
-    $revisit_delay_value = intval($revisit_delay / $revisit_unit_mult);
+    list($same_tab_delay_min, $same_tab_delay_max) = array($rm_show['same_tab_delay_min'], $rm_show['same_tab_delay_max']);
+    list($new_tab_delay_min, $new_tab_delay_max) = array($rm_show['new_tab_delay_min'], $rm_show['new_tab_delay_max']);
+    $same_tab_require_click = $rm_show['same_tab_require_click'];
+    $open_on_every = $rm_show['open_on_every'];
+    $revisit_delay_unit = $rm_show['revisit_delay_unit'];
+    $revisit_delay_value = $rm_show['revisit_delay'];
 
     $total_minutes = (int) devdredi_get_setting('runtime_minutes', 0);
     $run_time_days = intdiv($total_minutes, 60 * 24);
@@ -1687,7 +2019,7 @@ function devdredi_settings_page()
         })();
         <?php }); ?>
         <main>
-<form method="post" id="devdredi-form">
+<form method="post" action="<?php echo esc_url(devdredi_form_url()); ?>" id="devdredi-form" novalidate>
         <?php devdredi_admin_js_capture(function () { ?>
         window.DEVDREDI_COUNTS = {
             source: <?php echo wp_json_encode((object) devdredi_get_setting('rc_by_source', array())); ?>,
@@ -1729,6 +2061,8 @@ function devdredi_settings_page()
         <?php }); ?>
         <div class="max-w-5xl px-6 pt-3 pb-6 space-y-8">
             <?php wp_nonce_field('devdredi_save_settings', 'devdredi_nonce'); ?>
+            <?php // Enter in a field presses the FIRST submit button of the form. That has to be Save, never Stop or Run. ?>
+            <button type="submit" name="devdredi_save" value="1" tabindex="-1" aria-hidden="true" style="position:absolute;width:1px;height:1px;padding:0;border:0;overflow:hidden;clip:rect(0 0 0 0);margin:-1px;"></button>
 
             <section>
                 <div class="dd-sec-head">
@@ -1738,17 +2072,17 @@ function devdredi_settings_page()
                 </div>
                 <div class="dd-card">
                     <?php
-                    $rm_rules = devdredi_get_rules();
-                    $rm_active = devdredi_raw_get_setting('active_rule', $rm_rules[0]['id']);
                     $rm_nonce = wp_create_nonce('devdredi_rule_action');
                     $rm_base = admin_url('admin.php?page=devdome-redirect-manager');
                     $rm_active_nick = '';
                     $rm_active_pos = 0;
                     foreach ($rm_rules as $idx => $r) { if ($r['id'] === $rm_active) { $rm_active_nick = isset($r['nickname']) ? $r['nickname'] : ''; $rm_active_pos = $idx + 1; } }
                     ?>
-                    <input type="hidden" name="rule_nickname" id="dd-rule-nickname" value="<?php echo esc_attr($rm_active_nick); ?>">
+                    <input type="hidden" name="rule_nickname" id="dd-rule-nickname" value="<?php echo devdredi_attr($rm_active_nick); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- esc_attr() inside ?>">
+                    <input type="hidden" name="rm_rule_mark" id="dd-rule-mark" value="<?php echo esc_attr(isset($ddrm_rules_data[$rm_active]['_mark']) ? $ddrm_rules_data[$rm_active]['_mark'] : ''); ?>">
                     <input type="hidden" name="rm_editing_rule" id="dd-editing-rule" value="<?php echo esc_attr($rm_active); ?>">
                     <input type="hidden" name="rule_order" id="dd-rule-order" value="">
+                    <input type="hidden" name="rm_order_was" id="dd-rule-order-was" value="<?php echo esc_attr(devdredi_order_text($rm_rules)); ?>">
                     <div class="dd-rule-list" id="dd-rule-list">
                         <?php devdredi_print_rule_rows($rm_rules, $rm_active, $rm_base, $rm_nonce); ?>
                     </div>
@@ -1793,16 +2127,37 @@ function devdredi_settings_page()
                 var nickStore = document.getElementById('dd-rule-nickname');
                 var orderStore = document.getElementById('dd-rule-order');
 
-                function syncOrder(){
-                    if (!orderStore) return;
-                    orderStore.value = [].map.call(list.querySelectorAll('.dd-rule-row'), function(r){ return r.getAttribute('data-rule'); }).join(',');
-                }
+                var wasStore = document.getElementById('dd-rule-order-was');
+                function shownOrder(){ return [].map.call(list.querySelectorAll('.dd-rule-row'), function(r){ return r.getAttribute('data-rule'); }); }
+                // Only a changed order is sent: a form that just saves settings never puts an older order back.
+                function syncOrder(){ if (orderStore) { var now = shownOrder().join(','); orderStore.value = (now === wasStore.value) ? '' : now; } }
                 function renumber(){
                     list.querySelectorAll('.dd-rule-row').forEach(function(row, i){
                         var pri = row.querySelector('.dd-rule-pri'); if (pri) pri.textContent = 'Priority ' + (i + 1);
                     });
                 }
                 syncOrder();
+                // A new list from the server: an order dragged before and a nickname typed before stay on the screen.
+                window.ddRelist = function(html){
+                    var dragged = orderStore.value ? orderStore.value.split(',') : [], typed = nickStore ? nickStore.value : '';
+                    var was = wasStore.value ? wasStore.value.split(',') : [];
+                    list.innerHTML = html;
+                    var now = shownOrder(), both = function(a, b){ return a.filter(function(id){ return b.indexOf(id) !== -1; }).join(','); };
+                    wasStore.value = now.join(',');
+                    // Added and deleted rules are no new order. Two orders at once: the person here decides, nothing is put back silently.
+                    if (dragged.length && both(was, now) !== both(now, was) && !window.confirm('The order of the rules was changed somewhere else meanwhile. Keep the order you dragged here? Cancel shows the new order.')) { dragged = []; }
+                    if (dragged.length) {
+                        var known = dragged.filter(function(id){ return now.indexOf(id) !== -1; }); // a rule added elsewhere keeps its place
+                        now.map(function(id){ return dragged.indexOf(id) === -1 ? id : known.shift(); }).forEach(function(id){
+                            var row = list.querySelector('.dd-rule-row[data-rule="' + id + '"]'), panel = document.getElementById('dd-rule-stats-' + id);
+                            if (row) { list.appendChild(row); if (panel) list.appendChild(panel); }
+                        });
+                        renumber();
+                    }
+                    syncOrder();
+                    var on = list.querySelector('.dd-rule-row.is-active'), ed = document.getElementById('dd-editing-rule');
+                    if (on && ed && on.getAttribute('data-rule') === ed.value) { on.querySelector('.dd-rule-name').value = typed; }
+                };
 
                 // Nickname input of the ACTIVE rule -> mirrored to the hidden field, persisted on Save.
                 list.addEventListener('focusin', function(e){
@@ -1911,7 +2266,7 @@ function devdredi_settings_page()
                     var bc=panel.querySelector('.dd-bycountry'); if(bc){
                         var codes=Object.keys(o.cc||{}).sort(function(a,b){return o.cc[b]-o.cc[a];});
                         if(!codes.length){ bc.style.display='none'; }
-                        else { bc.style.display='flex'; var html='<span>By Country:</span>'; codes.forEach(function(c){ html+=' <span>'+c+': <span style="color:#4f46e5;font-size:15px;">'+o.cc[c]+'</span></span>'; }); bc.innerHTML=html; }
+                        else { bc.style.display='flex'; bc.textContent=''; var part=function(text){ var s=document.createElement('span'); s.textContent=text; return s; }; bc.appendChild(part('By Country:')); codes.forEach(function(c){ var one=part(c+': '), n=part(o.cc[c]); n.style.cssText='color:#4f46e5;font-size:15px;'; one.appendChild(n); bc.appendChild(document.createTextNode(' ')); bc.appendChild(one); }); }
                     }
                 }
                 document.addEventListener('change', function(e){ var s=e.target.closest && e.target.closest('.dd-range'); if(!s) return; var row=s.closest('.dd-rule-row'); if(row) applyRange(row); });
@@ -1943,7 +2298,7 @@ function devdredi_settings_page()
                 }
 
                 /* Redirect Source radios: "Links found on page" -> Page Link Rules; otherwise -> Destination Links */
-                var rsRadios = document.querySelectorAll('input[name="redirect_source"]');
+                var rsRadios = document.querySelectorAll('#devdredi-form input[name="redirect_source"]');
                 var rowDest = document.getElementById('dd-row-destlinks');
                 var rowPage = document.getElementById('dd-row-pagelinks');
                 var rsLabel = document.getElementById('dd-destlinks-label');
@@ -1971,7 +2326,7 @@ function devdredi_settings_page()
                 syncRedirectSource();
 
                 /* Pages To Redirect radios: "Selected pages or URL paths" -> show Target Pages row */
-                var wtrRadios = document.querySelectorAll('input[name="what_to_redirect"]');
+                var wtrRadios = document.querySelectorAll('#devdredi-form input[name="what_to_redirect"]');
                 var rowTarget = document.getElementById('dd-row-targetpages');
                 function syncWhatToRedirect() {
                     var v = '';
@@ -1995,7 +2350,7 @@ function devdredi_settings_page()
                             rsFound.style.display = 'none';
                             var f = rsFound.querySelector('input[name="redirect_source"]');
                             if (f && f.checked) {
-                                var prov = document.querySelector('input[name="redirect_source"][value="provided"]');
+                                var prov = document.querySelector('#devdredi-form input[name="redirect_source"][value="provided"]');
                                 if (prov) { prov.checked = true; prov.dispatchEvent(new Event('change', { bubbles: true })); }
                             }
                         } else {
@@ -2015,6 +2370,14 @@ function devdredi_settings_page()
                     if (/^\^/.test(l) || l.indexOf('*') !== -1) return true;                // a pattern (1.5.10): ^regex or * wildcard
                     return /^\//.test(l) || /^https?:\/\//i.test(l) || /^[^\/]+\.[^\/]/.test(l); // path, URL, or domain
                 };
+                /* A destination is a web address: a path alone (/landing) never redirects (same test as devdredi_is_destination) */
+                var isDest = function (l) {
+                    l = l.trim();
+                    if (!isLink(l) || /^[\/^]/.test(l) || l.indexOf('*') !== -1) return false;
+                    if (!/^https?:\/\//i.test(l)) { if (l.indexOf(':') !== -1) return false; l = 'https://' + l; }
+                    try { var u = new URL(l), h = u.hostname; return !u.username && !u.password && (/[^.]\.[^.]/.test(h) || h === window.location.hostname); } catch (e) { return false; }
+                };
+                window.ddIsDest = isDest;
                 window.ddIsLink = isLink; // shared with the legacy Destination/Selected counter below
 
                 /* Shared "Remove All" control (inline Yes/No confirm). onClear() empties the list. */
@@ -2039,6 +2402,19 @@ function devdredi_settings_page()
                     if (!show) { var b = wrap.querySelector('[data-act="ask"]'), c = wrap.querySelector('[data-act="confirm"]'); if (b) b.style.display = ''; if (c) c.style.display = 'none'; }
                 };
 
+                /* What could not be added stays in its field, with the reason under it. No lines = all added, the note goes. */
+                var ddLeft = function (input, lines, why) {
+                    input.value = lines.join('\n');
+                    var note = document.getElementById(input.id + '-left');
+                    if (!note) {
+                        note = document.createElement('small'); note.id = input.id + '-left';
+                        note.style.cssText = 'display:block;margin-top:6px;color:#ef4444;font-size:12px;';
+                        input.parentNode.parentNode.insertBefore(note, input.parentNode.nextSibling);
+                    }
+                    note.textContent = lines.length ? why : '';
+                    note.style.display = lines.length ? 'block' : 'none';
+                };
+
                 /* Custom URLs: input + Add -> list rows (same look/logic as the picker's selected list) */
                 var cuInput = document.getElementById('dd-custom-input');
                 var cuAdd = document.getElementById('dd-custom-add');
@@ -2046,7 +2422,7 @@ function devdredi_settings_page()
                 var cuStore = document.getElementById('dd-custom-store');
                 var cuCount = document.getElementById('dd-custom-count');
                 if (cuInput && cuAdd && cuList && cuStore) {
-                    var cuItems = cuStore.value.split('\n').map(function (l) { return l.trim(); }).filter(isLink);
+                    var cuItems = cuStore.value.split('\n').map(function (l) { return l.trim(); }).filter(Boolean); // what is stored is shown, all of it
                     var cuNormalize = function (raw) {
                         var v = (raw || '').trim();
                         if (v === '' || /\s/.test(v)) return '';
@@ -2088,13 +2464,14 @@ function devdredi_settings_page()
                     };
                     ddWireRemoveAll('dd-custom-removeall', function () { cuItems = []; cuRender(); });
                     var cuAddNow = function () {
-                        var added = false;
+                        var added = false, left = [];
                         cuInput.value.split('\n').forEach(function (line) {
                             var v = cuNormalize(line);
+                            if (!v && line.trim()) { left.push(line); }
                             if (v && cuItems.indexOf(v) === -1) { cuItems.push(v); added = true; }
                         });
                         if (added) cuRender();
-                        cuInput.value = '';
+                        ddLeft(cuInput, left, 'Not added: use a path such as /blog/ on its own line, without spaces.');
                         cuUpdateEntered();
                         cuInput.focus();
                     };
@@ -2102,7 +2479,7 @@ function devdredi_settings_page()
                     cuInput.addEventListener('input', cuUpdateEntered);
                     cuRender();
                     cuUpdateEntered();
-                    window.DEVDREDI_REINIT.push(function(){ cuItems = cuStore.value.split('\n').map(function(l){return l.trim();}).filter(isLink); cuRender(); cuUpdateEntered(); });
+                    window.DEVDREDI_REINIT.push(function(){ cuItems = cuStore.value.split('\n').map(function(l){return l.trim();}).filter(Boolean); ddLeft(cuInput, [], ''); cuRender(); cuUpdateEntered(); });
                 }
 
                 /* Referring websites: input + Add -> list rows (DESIGN.md 10, same look/logic as Custom URLs), store = referrer_list */
@@ -2116,7 +2493,7 @@ function devdredi_settings_page()
                     var rfNormalize = function (raw) {
                         var v = (raw || '').trim().toLowerCase();
                         v = v.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').replace(/[\/?#].*$/, '').replace(/^www\./, '');
-                        return v.replace(/[^a-z0-9.\-]/g, '').replace(/^\.+|\.+$/g, '');
+                        return /[^a-z0-9.\-]/.test(v) ? '' : v.replace(/^\.+|\.+$/g, ''); // a line that would lose a letter is no address
                     };
                     var rfParse = function (text) {
                         var out = [];
@@ -2158,7 +2535,7 @@ function devdredi_settings_page()
                     var rfAddNow = function () {
                         rfParse(rfInput.value).forEach(function (v) { if (rfItems.indexOf(v) === -1) rfItems.push(v); });
                         rfRender();
-                        rfInput.value = '';
+                        ddLeft(rfInput, rfInput.value.split('\n').filter(function (l) { return l.trim() && !rfNormalize(l); }), 'Not added: use a domain (reddit.com) or a word (reddit), one per line, letters, digits, dots and hyphens only.');
                         rfUpdateEntered();
                     };
                     rfAdd.addEventListener('click', function () { rfAddNow(); rfInput.focus(); });
@@ -2167,7 +2544,7 @@ function devdredi_settings_page()
                     if (rfInput.form) { rfInput.form.addEventListener('submit', function () { if (rfInput.value.trim()) { rfAddNow(); } }); }
                     rfRender();
                     rfUpdateEntered();
-                    window.DEVDREDI_REINIT.push(function () { rfItems = rfParse(rfStore.value); rfInput.value = ''; rfRender(); rfUpdateEntered(); });
+                    window.DEVDREDI_REINIT.push(function () { rfItems = rfParse(rfStore.value); ddLeft(rfInput, [], ''); rfRender(); rfUpdateEntered(); });
                 }
 
                 /* Provided links: input + Add -> list rows (same look/logic as Custom URLs), store = links_list */
@@ -2179,7 +2556,7 @@ function devdredi_settings_page()
                 if (pvInput && pvAdd && pvList && pvStore) {
                     var pvItems = pvStore.value.split('\n').map(function (l) { return l.trim(); }).filter(isLink);
                     var pvSync = function () { pvStore.value = pvItems.join('\n'); };
-                    var pvUpdateEntered = function () { if (pvEntered) pvEntered.textContent = pvInput.value.split('\n').filter(isLink).length; };
+                    var pvUpdateEntered = function () { if (pvEntered) pvEntered.textContent = pvInput.value.split('\n').filter(isDest).length; };
                     var pvRender = function () {
                         pvList.innerHTML = '';
                         if (pvItems.length) {
@@ -2222,20 +2599,21 @@ function devdredi_settings_page()
                     };
                     ddWireRemoveAll('dd-prov-removeall', function () { pvItems = []; pvRender(); });
                     pvAdd.addEventListener('click', function () {
-                        var added = false;
+                        var added = false, left = [];
                         pvInput.value.split('\n').forEach(function (line) {
                             var v = line.trim();
-                            if (isLink(v) && pvItems.indexOf(v) === -1) { pvItems.push(v); added = true; }
+                            if (v && !isDest(v)) { left.push(line); }
+                            if (isDest(v) && pvItems.indexOf(v) === -1) { pvItems.push(v); added = true; }
                         });
                         if (added) pvRender();
-                        pvInput.value = '';
+                        ddLeft(pvInput, left, 'Not added: use a web address such as https://example.com/landing on its own line, without spaces. A path alone (/landing) is not enough.');
                         pvUpdateEntered();
                         pvInput.focus();
                     });
                     pvInput.addEventListener('input', pvUpdateEntered);
                     pvRender();
                     pvUpdateEntered();
-                    window.DEVDREDI_REINIT.push(function(){ pvItems = pvStore.value.split('\n').map(function(l){return l.trim();}).filter(isLink); pvRender(); pvUpdateEntered(); });
+                    window.DEVDREDI_REINIT.push(function(){ pvItems = pvStore.value.split('\n').map(function(l){return l.trim();}).filter(isLink); ddLeft(pvInput, [], ''); pvRender(); pvUpdateEntered(); });
                 }
 
                 /* Link/Button Contains: input + Add -> list rows (same look/logic as Destination URLs). Entries are URL fragments. */
@@ -2245,12 +2623,12 @@ function devdredi_settings_page()
                 var plcStore = document.getElementById('dd-plc-store');
                 var plcEntered = document.getElementById('dd-plc-entered');
                 if (plcInput && plcAdd && plcList && plcStore) {
-                    var plcOk = function (s) { s = s.trim(); return s !== '' && !/\s/.test(s); };
+                    var plcOk = function (s) { s = s.trim(); return s !== '' && !/[\s|]/.test(s); };
                     // Each item = { frag, nth } stored per line as "frag|nth" (nth = which matching link on the page).
                     var plcParse = function (line) {
                         var parts = line.split('|');
                         var frag = (parts[0] || '').trim();
-                        var nth = parseInt(parts[1], 10); if (!(nth >= 1)) nth = 1;
+                        var nth = parseInt(parts[1], 10); if (!(nth >= 1)) nth = 1; // a stored line always has a number
                         return { frag: frag, nth: nth };
                     };
                     var plcItems = plcStore.value.split('\n').map(plcParse).filter(function (i) { return plcOk(i.frag); });
@@ -2270,8 +2648,8 @@ function devdredi_settings_page()
                                 var actions = document.createElement('span'); actions.style.display = 'flex'; actions.style.alignItems = 'center'; actions.style.gap = '12px'; actions.style.flexShrink = '0';
                                 var nthWrap = document.createElement('span'); nthWrap.className = 'dd-sel-nth';
                                 nthWrap.appendChild(document.createTextNode('link #'));
-                                var nthInput = document.createElement('input'); nthInput.type = 'number'; nthInput.min = '1'; nthInput.value = item.nth; nthInput.title = 'Which matching link/button on the page to use (1 = first)';
-                                nthInput.addEventListener('change', function () { var n = parseInt(nthInput.value, 10); if (!(n >= 1)) n = 1; item.nth = n; nthInput.value = n; plcSync(); });
+                                var nthInput = document.createElement('input'); nthInput.type = 'number'; nthInput.min = '1'; nthInput.step = '1'; nthInput.required = true; nthInput.value = item.nth; nthInput.title = 'Which matching link/button on the page to use (1 = first)';
+                                nthInput.addEventListener('change', function () { item.nth = nthInput.value; plcSync(); }); // as typed: Save points at a wrong number, the server corrects one that is hidden
                                 nthInput.addEventListener('mousedown', function (e) { e.stopPropagation(); });
                                 nthInput.setAttribute('draggable', 'false');
                                 nthWrap.appendChild(nthInput);
@@ -2307,20 +2685,21 @@ function devdredi_settings_page()
                     };
                     ddWireRemoveAll('dd-plc-removeall', function () { plcItems = []; plcRender(); });
                     plcAdd.addEventListener('click', function () {
-                        var added = false;
+                        var added = false, left = [];
                         plcInput.value.split('\n').forEach(function (line) {
                             var v = line.trim();
+                            if (v && !plcOk(v)) { left.push(line); }
                             if (plcOk(v) && !plcItems.some(function (i) { return i.frag === v; })) { plcItems.push({ frag: v, nth: 1 }); added = true; }
                         });
                         if (added) plcRender();
-                        plcInput.value = '';
+                        ddLeft(plcInput, left, 'Not added: use a part of a link such as amazon.com, one per line, without spaces and without the | sign.');
                         plcUpdateEntered();
                         plcInput.focus();
                     });
                     plcInput.addEventListener('input', plcUpdateEntered);
                     plcRender();
                     plcUpdateEntered();
-                    window.DEVDREDI_REINIT.push(function(){ plcItems = plcStore.value.split('\n').map(plcParse).filter(function(i){return plcOk(i.frag);}); plcRender(); plcUpdateEntered(); });
+                    window.DEVDREDI_REINIT.push(function(){ plcItems = plcStore.value.split('\n').map(plcParse).filter(function(i){return plcOk(i.frag);}); ddLeft(plcInput, [], ''); plcRender(); plcUpdateEntered(); });
                 }
 
                 /* Transit: one domain only. Add validates the domain, then shows Edit/Remove. Store = transit_domain */
@@ -2684,7 +3063,7 @@ function devdredi_settings_page()
                     <th>Referring Websites</th>
                     <td>
                         <div style="display:flex; gap:8px; align-items:flex-start;">
-                            <textarea id="dd-ref-input" rows="3" class="dd-textarea" placeholder="e.g. reddit or facebook.com, one per line" autocomplete="off" style="flex:1;"></textarea>
+                            <textarea name="dd_ref_input" id="dd-ref-input" rows="3" class="dd-textarea" placeholder="e.g. reddit or facebook.com, one per line" autocomplete="off" style="flex:1;"></textarea>
                             <button type="button" id="dd-ref-add" class="dd-list-addbtn">Add</button>
                         </div>
                         <small style="display:block;margin-top:8px;"><span id="dd-ref-entered">0</span> website(s) entered</small>
@@ -2732,7 +3111,7 @@ function devdredi_settings_page()
                         <!-- Custom URLs: input + Add -> list (same logic/style as the picker) -->
                         <div id="devdredi-custom-block" style="<?php echo ($what_to_redirect === 'custom_urls') ? '' : 'display:none;'; ?>">
                             <div style="display:flex; gap:8px; align-items:flex-start;">
-                                <textarea id="dd-custom-input" rows="3" class="dd-textarea" placeholder="e.g. /blog/ or /blog/best-headphones/ — one per line" autocomplete="off" style="flex:1;"></textarea>
+                                <textarea name="dd_custom_input" id="dd-custom-input" rows="3" class="dd-textarea" placeholder="e.g. /blog/ or /blog/best-headphones/ — one per line" autocomplete="off" style="flex:1;"></textarea>
                                 <button type="button" id="dd-custom-add">Add</button>
                             </div>
                             <small id="devdredi-custom-count" style="display:block;margin-top:8px;"><span id="dd-custom-count">0</span> link(s) entered</small>
@@ -2829,7 +3208,7 @@ function devdredi_settings_page()
                         <!-- Provided links: input + Add -> list (same logic/style as Custom URLs) -->
                         <div id="rm-provided-block" style="<?php echo ($redirect_source === 'transit') ? 'display:none;' : ''; ?>">
                             <div style="display:flex; gap:8px; align-items:flex-start;">
-                                <textarea id="dd-prov-input" rows="3" class="dd-textarea" placeholder="e.g. example.com or https://example.com/landing — one per line" autocomplete="off" style="flex:1;"></textarea>
+                                <textarea name="dd_prov_input" id="dd-prov-input" rows="3" class="dd-textarea" placeholder="e.g. example.com or https://example.com/landing — one per line" autocomplete="off" style="flex:1;"></textarea>
                                 <button type="button" id="dd-prov-add" class="dd-list-addbtn">Add</button>
                             </div>
                             <small id="dd-prov-count" style="display:block;margin-top:8px;"><span id="dd-prov-entered">0</span> link(s) entered</small>
@@ -2842,7 +3221,7 @@ function devdredi_settings_page()
                         <!-- Transit: one domain only, add + validate, then edit/remove -->
                         <div id="rm-transit-block" style="<?php echo ($redirect_source === 'transit') ? '' : 'display:none;'; ?>">
                             <div id="dd-transit-entry" style="display:flex; gap:8px; align-items:center;">
-                                <input type="text" id="dd-transit-input" placeholder="otherdomain.com" autocomplete="off" style="flex:1;">
+                                <input type="text" name="dd_transit_input" id="dd-transit-input" placeholder="otherdomain.com" autocomplete="off" style="flex:1;">
                                 <button type="button" id="dd-transit-add" class="dd-list-addbtn">Add</button>
                             </div>
                             <small id="dd-transit-error" style="display:none;margin-top:6px;color:#ef4444;font-size:12px;"></small>
@@ -2857,7 +3236,7 @@ function devdredi_settings_page()
                     <th>Find Links/Buttons Containing</th>
                     <td>
                         <div style="display:flex; gap:8px; align-items:flex-start;">
-                            <textarea id="dd-plc-input" rows="3" class="dd-textarea" placeholder="e.g. amazon.com or ebay.com — one per line" autocomplete="off" style="flex:1;"></textarea>
+                            <textarea name="dd_plc_input" id="dd-plc-input" rows="3" class="dd-textarea" placeholder="e.g. amazon.com or ebay.com — one per line" autocomplete="off" style="flex:1;"></textarea>
                             <button type="button" id="dd-plc-add" class="dd-list-addbtn">Add</button>
                         </div>
                         <small id="dd-plc-count" style="display:block;margin-top:8px;"><span id="dd-plc-entered">0</span> link(s) entered</small>
@@ -2904,7 +3283,7 @@ function devdredi_settings_page()
                                     <span class="dd-spread-tick" style="left:25%;"></span>
                                     <span class="dd-spread-tick" style="left:50%;"></span>
                                     <span class="dd-spread-tick" style="left:75%;"></span>
-                                    <input type="range" name="descending_spread" min="0" max="1" step="0.01" value="<?php echo esc_attr($descending_spread); ?>">
+                                    <input type="range" name="descending_spread" min="0" max="1" step="any" value="<?php echo esc_attr($descending_spread); ?>">
                                 </div>
                             </div>
                             <input type="hidden" name="descending_seed" id="wp-descending-seed" value="<?php echo esc_attr($descending_seed); ?>">
@@ -2928,8 +3307,8 @@ function devdredi_settings_page()
                 <?php
                 // Split UI -> existing backend: run_once (never/ip/ip_ua) + revisit_delay.
                 //   always  = never           | once = ip/ip_ua, no delay | window = ip/ip_ua + delay
-                $rf_freq    = ($run_once === 'never') ? 'always' : (($revisit_delay > 0) ? 'window' : 'once');
-                $rf_matchby = ($run_once === 'ip_ua') ? 'ip_ua' : 'ip';
+                $rf_freq    = $rm_show['rf_freq'];
+                $rf_matchby = $rm_show['rf_matchby'];
                 $freq_labels = array('always' => 'Every visit', 'once' => 'Once per visitor', 'window' => 'After a delay');
                 $match_labels = array('ip' => 'IP address', 'ip_ua' => 'IP + Browser/Device');
                 ?>
@@ -3074,6 +3453,7 @@ function devdredi_settings_page()
                     <td>
                         <div class="dd-dd w-64" data-name="open_mode">
                             <input type="hidden" name="open_mode" value="<?php echo esc_attr($open_mode); ?>">
+                            <input type="hidden" name="open_mode_kept" id="dd-open-mode-kept" value="<?php echo esc_attr($rm_show['open_mode_kept']); ?>">
                             <div class="dd-dd-trigger" tabindex="0">
                                 <span class="dd-dd-label"><?php echo ($open_mode === 'new_tab') ? 'New Tab' : 'Same Tab'; ?></span>
                                 <svg class="dd-dd-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"></path></svg>
@@ -3089,7 +3469,7 @@ function devdredi_settings_page()
                 <tr id="wp-same-tab-delay" style="display:none;">
                     <th>Same Tab Link Delay</th>
                     <td>
-                        <?php $same_tab_is_delay = ($same_tab_delay_min > 0 || $same_tab_delay_max > 0); ?>
+                        <?php $same_tab_is_delay = ($rm_show['same_tab_delay_mode'] === 'delay'); ?>
                         <div class="flex flex-col gap-2.5 items-start">
                             <label style="margin-right:20px;">
                                 <input type="radio" name="same_tab_delay_mode" value="instant" <?php checked(!$same_tab_is_delay); ?>>
@@ -3102,10 +3482,10 @@ function devdredi_settings_page()
                             </label>
                         </div>
                         <div id="wp-same-tab-delay-fields" style="margin-top:10px;<?php echo $same_tab_is_delay ? '' : 'display:none;'; ?>">
-                            <input type="number" step="0.001" name="same_tab_delay_min"
+                            <input type="number" step="any" name="same_tab_delay_min"
                                 value="<?php echo esc_attr($same_tab_delay_min); ?>" style="width:60px;">
                             —
-                            <input type="number" step="0.001" name="same_tab_delay_max"
+                            <input type="number" step="any" name="same_tab_delay_max"
                                 value="<?php echo esc_attr($same_tab_delay_max); ?>" style="width:60px;">
                         </div>
                     </td>
@@ -3130,10 +3510,10 @@ function devdredi_settings_page()
                             Wait a delay after the click
                         </label>
                         <div id="wp-same-tab-after-click-fields" style="margin-top:10px;<?php echo $same_tab_after_click_enabled ? '' : 'display:none;'; ?>">
-                            <input type="number" step="0.001" min="0" max="4" name="same_tab_after_click_min"
+                            <input type="number" step="any" min="0" max="4" name="same_tab_after_click_min"
                                 value="<?php echo esc_attr($same_tab_after_click_min); ?>" style="width:60px;">
                             —
-                            <input type="number" step="0.001" min="0" max="4" name="same_tab_after_click_max"
+                            <input type="number" step="any" min="0" max="4" name="same_tab_after_click_max"
                                 value="<?php echo esc_attr($same_tab_after_click_max); ?>" style="width:60px;">
                         </div>
                         <p class="dd-hint">Random wait after the click, in seconds. <span class="dd-tip"><span class="dashicons dashicons-info-outline"></span><span class="dd-tip-box">After the visitor clicks, wait a random time (seconds) between these two values before redirecting. Max 4 seconds.</span></span></p>
@@ -3143,7 +3523,7 @@ function devdredi_settings_page()
                 <tr id="wp-new-tab-delay" style="display:none;">
                     <th>New Tab Link Delay</th>
                     <td>
-                        <?php $new_tab_is_delay = ($new_tab_delay_min > 0 || $new_tab_delay_max > 0); ?>
+                        <?php $new_tab_is_delay = ($rm_show['new_tab_delay_mode'] === 'delay'); ?>
                         <div class="flex flex-col gap-2.5 items-start">
                             <label style="margin-right:20px;">
                                 <input type="radio" name="new_tab_delay_mode" value="instant" <?php checked(!$new_tab_is_delay); ?>>
@@ -3156,10 +3536,10 @@ function devdredi_settings_page()
                             </label>
                         </div>
                         <div id="wp-new-tab-delay-fields" style="margin-top:10px;<?php echo $new_tab_is_delay ? '' : 'display:none;'; ?>">
-                            <input type="number" step="0.001" min="0" name="new_tab_delay_min"
+                            <input type="number" step="any" min="0" name="new_tab_delay_min"
                                 value="<?php echo esc_attr($new_tab_delay_min); ?>" style="width:60px;">
                             —
-                            <input type="number" step="0.001" min="0" name="new_tab_delay_max"
+                            <input type="number" step="any" min="0" name="new_tab_delay_max"
                                 value="<?php echo esc_attr($new_tab_delay_max); ?>" style="width:60px;">
                         </div>
                     </td>
@@ -3172,10 +3552,10 @@ function devdredi_settings_page()
                             Wait a delay after the click
                         </label>
                         <div id="wp-after-click-delay-fields" style="margin-top:10px;<?php echo $after_click_enabled ? '' : 'display:none;'; ?>">
-                            <input type="number" step="0.001" min="0" max="4" name="after_click_min"
+                            <input type="number" step="any" min="0" max="4" name="after_click_min"
                                 value="<?php echo esc_attr($after_click_min); ?>" style="width:60px;">
                             —
-                            <input type="number" step="0.001" min="0" max="4" name="after_click_max"
+                            <input type="number" step="any" min="0" max="4" name="after_click_max"
                                 value="<?php echo esc_attr($after_click_max); ?>" style="width:60px;">
                         </div>
                         <p class="dd-hint">Random wait after the click before the new tab opens, in seconds. <span class="dd-tip"><span class="dashicons dashicons-info-outline"></span><span class="dd-tip-box">After the visitor clicks, wait a random time (seconds) between these two values before the new tab opens. Max 4 seconds — longer gets blocked by the browser's pop-up blocker.</span></span></p>
@@ -3343,12 +3723,12 @@ function devdredi_settings_page()
                     <th>Bypass Link</th>
                     <td>
                         <div id="dd-bypass-entry" style="display:flex; gap:8px; align-items:center; max-width:480px;">
-                            <input type="text" id="dd-bypass-input" placeholder="https://google.com" autocomplete="off" style="flex:1;">
+                            <input type="text" name="dd_bypass_input" id="dd-bypass-input" placeholder="https://google.com" autocomplete="off" style="flex:1;">
                             <button type="button" id="dd-bypass-add" class="dd-list-addbtn">Add</button>
                         </div>
                         <small id="dd-bypass-error" style="display:none;margin-top:6px;color:#ef4444;font-size:12px;"></small>
                         <div id="dd-bypass-selected" style="max-width:480px;"></div>
-                        <input type="hidden" name="fallback_url" id="dd-bypass-store" value="<?php echo esc_attr(devdredi_get_setting('fallback_url', '')); ?>">
+                        <input type="hidden" name="fallback_url" id="dd-bypass-store" value="<?php echo devdredi_attr(devdredi_get_setting('fallback_url', '')); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- esc_attr() inside ?>">
                     </td>
                 </tr>
                 <tr>
@@ -3616,7 +3996,7 @@ function devdredi_settings_page()
 
             <?php devdredi_admin_js_capture(function () { ?>
                 document.addEventListener('DOMContentLoaded', function () {
-                    var form = document.querySelector('form[action=""]') || document.querySelector('form');
+                    var form = document.getElementById('devdredi-form');
                     if (!form) return;
                     
                     var field_links_list = form.querySelector('textarea[name="links_list"]');
@@ -3627,8 +4007,8 @@ function devdredi_settings_page()
                     var field_same_tab_delay_max = form.querySelector('input[name="same_tab_delay_max"]');
                     var field_open_mode = form.querySelector('[name="open_mode"]');
                     var field_fallback_mode = form.querySelector('[name="fallback_mode"]');
-                    var field_fallback_url = document.getElementById('dd-bypass-store'); // the hidden store that carries fallback_url
                     
+                    var keptStore = document.getElementById('dd-open-mode-kept'), wasServerSide = null; // the choice waits here while the method allows only Same Tab
                     function syncRedirectType() {
                         var selectedType = 'js';
                         if (field_redirect_type) selectedType = field_redirect_type.value;
@@ -3638,20 +4018,21 @@ function devdredi_settings_page()
                         var openModeDd = document.querySelector('.dd-dd[data-name="open_mode"]');
                         if (isServerSide) {
                             // 301/302 can only open in the same tab — lock the dropdown to Same Tab.
+                            if (wasServerSide === false && field_open_mode) keptStore.value = field_open_mode.value;
                             if (window.ddSetSelect) window.ddSetSelect('open_mode', 'same_tab');
                             if (openModeDd) openModeDd.classList.add('is-disabled');
                         } else {
                             if (openModeDd) openModeDd.classList.remove('is-disabled');
+                            if (wasServerSide && window.ddSetSelect) { window.ddSetSelect('open_mode', keptStore.value); } // back to what was chosen before
                         }
+                        wasServerSide = isServerSide;
 
                         if (field_same_tab_delay_min) {
-                            field_same_tab_delay_min.disabled = isServerSide;
-                            if (isServerSide) field_same_tab_delay_min.value = '0';
+                            field_same_tab_delay_min.readOnly = isServerSide; // a disabled field is not sent, and its number would be lost
                             field_same_tab_delay_min.style.backgroundColor = isServerSide ? '#eee' : '';
                         }
                         if (field_same_tab_delay_max) {
-                            field_same_tab_delay_max.disabled = isServerSide;
-                            if (isServerSide) field_same_tab_delay_max.value = '0';
+                            field_same_tab_delay_max.readOnly = isServerSide;
                             field_same_tab_delay_max.style.backgroundColor = isServerSide ? '#eee' : '';
                         }
 
@@ -3687,11 +4068,6 @@ function devdredi_settings_page()
                         // "Redirect On Click" only makes sense with a delay (instant = immediate, no click to wait for).
                         var clickRow = document.getElementById('wp-same-tab-click');
                         if (clickRow) clickRow.style.display = isDelay ? 'table-row' : 'none';
-                        if (!isDelay) {
-                            if (field_same_tab_delay_min) field_same_tab_delay_min.value = '0';
-                            if (field_same_tab_delay_max) field_same_tab_delay_max.value = '0';
-                            if (stClickCheckbox) stClickCheckbox.checked = false;
-                        }
                         syncSameTabAfterClick();
                     }
                     stModeRadios.forEach(function (r) { r.addEventListener('change', syncSameTabDelayMode); });
@@ -3713,10 +4089,6 @@ function devdredi_settings_page()
                         // After Click Delay only applies when a delay is used (Instant = open immediately on click).
                         var acRow = document.getElementById('wp-after-click-delay');
                         if (acRow) acRow.style.display = isDelay ? 'table-row' : 'none';
-                        if (!isDelay) {
-                            if (field_new_tab_delay_min) field_new_tab_delay_min.value = '0';
-                            if (field_new_tab_delay_max) field_new_tab_delay_max.value = '0';
-                        }
                     }
                     ntModeRadios.forEach(function (r) { r.addEventListener('change', syncNewTabDelayMode); });
                     syncNewTabDelayMode();
@@ -3730,15 +4102,6 @@ function devdredi_settings_page()
                     if (ntAfterEnable) ntAfterEnable.addEventListener('change', syncNewTabAfterFields);
                     syncNewTabAfterFields();
 
-                    // Clamp every After Click Delay value to 4s max (pop-up blocker window).
-                    ['after_click_min', 'after_click_max', 'same_tab_after_click_min', 'same_tab_after_click_max'].forEach(function (n) {
-                        var f = form.querySelector('input[name="' + n + '"]');
-                        if (f) f.addEventListener('change', function () {
-                            if (parseFloat(f.value) > 4) f.value = '4';
-                            if (parseFloat(f.value) < 0 || isNaN(parseFloat(f.value))) f.value = '0';
-                        });
-                    });
-
                     syncRedirectType();
 
                     function syncFallback() {
@@ -3746,7 +4109,6 @@ function devdredi_settings_page()
                         var send = (mode === 'send');
                         var row = document.getElementById('dd-row-bypass');
                         if (row) row.style.display = send ? '' : 'none';
-                        if (field_fallback_url) field_fallback_url.disabled = !send; // disabled => not submitted when Leave
                     }
 
                     if (field_fallback_mode) field_fallback_mode.addEventListener('change', syncFallback);
@@ -3788,8 +4150,6 @@ function devdredi_settings_page()
                     var field_rf_freq = form.querySelector('[name="rf_freq"]');
                     var field_rf_match = form.querySelector('[name="rf_matchby"]');
                     var field_run_once = document.getElementById('dd-run-once');
-                    var field_open_on_every = document.getElementById('wp-open-on-every');
-                    var field_revisit_delay = document.getElementById('wp-revisit-delay');
                     var rowMatchBy   = document.getElementById('dd-row-matchby');
                     var rowOpenEvery = document.getElementById('dd-row-northuser');
                     var rowRevisit   = document.getElementById('dd-row-repeatdelay');
@@ -3810,8 +4170,6 @@ function devdredi_settings_page()
                         if (rowMatchBy)   rowMatchBy.style.display   = notAlways ? '' : 'none';
                         if (rowOpenEvery) rowOpenEvery.style.display = notAlways ? '' : 'none';
                         if (rowRevisit)   rowRevisit.style.display   = (freq === 'window') ? '' : 'none';
-                        if (!notAlways && field_open_on_every) field_open_on_every.value = '1';
-                        if (freq !== 'window' && field_revisit_delay) field_revisit_delay.value = '0';
                         if (freqTip && RF_FREQ_HINTS[freq]) freqTip.textContent = RF_FREQ_HINTS[freq];
                     }
 
@@ -4448,7 +4806,7 @@ function devdredi_settings_page()
             if (searchInput && countryList && selectedList && storeWhite && storeBlack) {
                 // Each mode keeps its own separate list; the picker operates on the active mode's store.
                 var activeStore = function () {
-                    var m = document.querySelector('input[name="geo_filter_mode"]:checked');
+                    var m = document.querySelector('#devdredi-form input[name="geo_filter_mode"]:checked');
                     return (m && m.value === 'blacklist') ? storeBlack : storeWhite;
                 };
                 var getCodes = function () {
@@ -4522,7 +4880,7 @@ function devdredi_settings_page()
                 });
 
                 // Switching mode swaps the picker to that mode's own list.
-                document.querySelectorAll('input[name="geo_filter_mode"]').forEach(function (r) {
+                document.querySelectorAll('#devdredi-form input[name="geo_filter_mode"]').forEach(function (r) {
                     r.addEventListener('change', function () {
                         searchInput.value = '';
                         countryList.style.display = 'none';
@@ -4547,10 +4905,41 @@ function devdredi_settings_page()
     <?php }); ?>
 
 
+            <input type="hidden" name="devdredi_form_end" value="1">
         </form>
         </main>
     </div>
     <?php devdredi_admin_js_capture(function () { ?>
+    /* Before a Save: what is typed but not added yet is added, and a wrong value is pointed at when it can be seen.
+       The form is novalidate on purpose: the browser's own check refuses the Save without a word when the wrong value
+       sits in a field that is hidden at the moment. The server corrects those and says so. */
+    (function () {
+        var form = document.getElementById('devdredi-form');
+        if (!form) return;
+        var seen = function (el) { return el.getClientRects().length > 0; };
+        form.addEventListener('submit', function (e) {
+            var by = e.submitter;
+            var stop = function () { e.preventDefault(); e.stopImmediatePropagation(); };
+            if (by && by.name !== 'devdredi_save' && by.name !== 'devdredi_run') { // Stop and Reset never wait for a field, but they do not save what is typed
+                if (!window.ddMayLose(true)) stop(); // the page is loaded again: a dragged order goes too
+                return;
+            }
+            var ids = ['custom', 'ref', 'prov', 'transit', 'plc', 'bypass'];
+            for (var i = 0; i < ids.length; i++) {
+                var input = document.getElementById('dd-' + ids[i] + '-input'), add = document.getElementById('dd-' + ids[i] + '-add');
+                // a locked single value (transit, bypass) keeps its text in the hidden input while the store holds it
+                var store = { transit: 'dd-transit-store', bypass: 'dd-bypass-store' }[ids[i]];
+                if (!input || !add || !input.value.trim() || (store && document.getElementById(store).value.trim())) continue;
+                add.click();
+                var left = store ? !document.getElementById(store).value.trim() : !!input.value.trim();
+                if (left && seen(input)) { stop(); input.focus(); input.scrollIntoView({ block: 'center' }); return; }
+            }
+            for (var n = 0; n < form.elements.length; n++) {
+                var el = form.elements[n];
+                if (el.willValidate && !el.validity.valid && seen(el)) { stop(); el.reportValidity(); return; }
+            }
+        }, true);
+    })();
     /* Preserve scroll position across the Save (full POST reload). */
     (function () {
         var KEY = 'devdredi_scroll';
@@ -4572,22 +4961,35 @@ function devdredi_settings_page()
     (function () {
         var SWITCH_NONCE = <?php echo wp_json_encode(wp_create_nonce('devdredi_rule_action')); ?>;
         var AJAX_URL = <?php echo wp_json_encode(admin_url('admin-ajax.php')); ?>;
-        function q(n){ return document.querySelector('[name="'+n+'"]'); }
-        function all(n){ return document.querySelectorAll('[name="'+n+'"]'); }
+        // Only the editor: the "Save My Version" form above it carries the same names with the typed values of one rule.
+        function q(n){ return document.querySelector('#devdredi-form [name="'+n+'"]'); }
+        function all(n){ return document.querySelectorAll('#devdredi-form [name="'+n+'"]'); }
         function fire(el){ if(el) el.dispatchEvent(new Event('change', { bubbles:true })); }
         function setVal(n,v){ var e=q(n); if(e){ e.value = (v==null?'':v); } }
         function setNum(n,v){ var e=q(n); if(e){ e.value = (v===''||v==null)?'0':v; } }
         function setCheck(n,v){ var e=q(n); if(e){ e.checked = !!(parseInt(v,10)||0); fire(e); } }
-        function setRadio(n,val){ all(n).forEach(function(r){ r.checked = (r.value===val); }); var c=document.querySelector('[name="'+n+'"]:checked'); fire(c); }
+        function setRadio(n,val){ all(n).forEach(function(r){ r.checked = (r.value===val); }); fire(document.querySelector('#devdredi-form [name="'+n+'"]:checked')); }
         function setStore(id,v){ var e=document.getElementById(id); if(e){ e.value = (v==null?'':v); } }
+        // What is typed in this rule and not saved yet: leaving the rule asks first.
+        var cleanForm = null;
+        function formText(){
+            var out = [];
+            new FormData(document.getElementById('devdredi-form')).forEach(function(v, k){ if (['rule_order','rm_order_was','rm_rule_mark','rm_editing_rule'].indexOf(k) === -1) out.push(k + '=' + v); });
+            return out.join('\n');
+        }
+        var touched = false; // an edit made while the page still loads is an edit: only what the page itself fills in later moves the baseline
+        ['input', 'change', 'click', 'drop'].forEach(function(n){ document.addEventListener(n, function(e){ if (e.isTrusted) touched = true; }, true); });
+        setTimeout(function(){ if (!touched) cleanForm = formText(); }, 0);
+        cleanForm = formText();
+        // Typed before this script ran: the field no longer holds what the server sent.
+        if ([].some.call(document.getElementById('devdredi-form').elements, function(el){ return /^(text|number|textarea|date|time)$/.test(el.type) && el.getClientRects().length && el.value !== el.defaultValue; })) { touched = true; cleanForm = ''; }
+        window.addEventListener('load', function(){ setTimeout(function(){ if (!touched) cleanForm = formText(); }, 0); });
+        window.ddMayLose = function(reload){ var order = document.getElementById('dd-rule-order'); return (formText() === cleanForm && !(reload && order && order.value)) || window.confirm('This rule has changes that are not saved. Continue and lose them?'); };
         function dd(n,v){ if(window.ddSetSelect) window.ddSetSelect(n, v==null?'':String(v)); }
 
         function applyRule(id, row){
             var s = window.DEVDREDI_RULES[id];
-            var ro = s.run_once || 'never';
-            var rev = parseInt(s.revisit_delay,10) || 0;
-            var unit = s.revisit_delay_unit || 'minutes';
-            var mult = unit==='days'?1440:(unit==='hours'?60:1);
+            var ro = s.run_once || 'never', show = s._show; // the same numbers the server prints
 
             // list-widget stores first, then reinit them
             setStore('dd-destlinks-field', s.links_list);
@@ -4608,15 +5010,15 @@ function devdredi_settings_page()
 
             // checkboxes
             [['links_repeat',s.links_repeat],['after_click_enabled',s.after_click_enabled],
-             ['same_tab_require_click',s.same_tab_require_click],['same_tab_after_click_enabled',s.same_tab_after_click_enabled],
+             ['same_tab_require_click',show.same_tab_require_click],['same_tab_after_click_enabled',s.same_tab_after_click_enabled],
              ['geo_filter_enabled',s.geo_filter_enabled],['trust_proxy',s.trust_proxy],
              ['device_desktop',s.device_desktop],['device_mobile',s.device_mobile],['device_tablet',s.device_tablet],
              ['purge_cache_on_save',s.purge_cache_on_save],['referrer_only_selected',s.referrer_only_selected],['skip_bots',s.skip_bots],['skip_old_browsers',s.skip_old_browsers],['visitor_check',s.visitor_check],['daily_limit_enabled',s.daily_limit_enabled],['never_ips_enabled',s.never_ips_enabled],['never_uas_enabled',s.never_uas_enabled],['never_roles_enabled',s.never_roles_enabled],['referrer_utm_scan',s.referrer_utm_scan],['outside_only',s.outside_only],['search_noindex',s.search_noindex],['search_disallow',s.search_disallow],['analytics_report',s.analytics_report]
             ].forEach(function(p){ setCheck(p[0],p[1]); });
 
             // numbers
-            [['same_tab_delay_min',s.same_tab_delay_min],['same_tab_delay_max',s.same_tab_delay_max],
-             ['new_tab_delay_min',s.new_tab_delay_min],['new_tab_delay_max',s.new_tab_delay_max],
+            [['same_tab_delay_min',show.same_tab_delay_min],['same_tab_delay_max',show.same_tab_delay_max],
+             ['new_tab_delay_min',show.new_tab_delay_min],['new_tab_delay_max',show.new_tab_delay_max],
              ['after_click_min',s.after_click_min],['after_click_max',s.after_click_max],
              ['same_tab_after_click_min',s.same_tab_after_click_min],['same_tab_after_click_max',s.same_tab_after_click_max],
              ['descending_seed',s.descending_seed]
@@ -4627,8 +5029,8 @@ function devdredi_settings_page()
             setNum('run_time_days', Math.floor(rt/1440));
             setNum('run_time_hours', Math.floor((rt/60)%24));
             setNum('run_time_minutes', rt%60);
-            setNum('revisit_delay', (ro==='never')?0:Math.floor(rev/mult));
-            setNum('open_on_every', (ro==='never')?1:(parseInt(s.open_on_every,10)||1));
+            setNum('revisit_delay', show.revisit_delay);
+            setNum('open_on_every', show.open_on_every);
 
             // range (spread) — fire input so its distribution preview refreshes
             var sp = q('descending_spread'); if(sp){ sp.value = (s.descending_spread===''||s.descending_spread==null)?0.5:s.descending_spread; sp.dispatchEvent(new Event('input',{bubbles:true})); fire(sp); }
@@ -4646,14 +5048,10 @@ function devdredi_settings_page()
             var st = Array.isArray(s.specific_times) ? s.specific_times : [];
             for(var i=1;i<=3;i++){ var r=st[i-1]||{}; var en=q('specific_time_'+i+'_enable'); if(en) en.checked = !!(parseInt(r.enable,10)||0); setVal('specific_time_'+i+'_start', r.start||'00:00'); setVal('specific_time_'+i+'_end', r.end||'23:59'); }
 
-            // delay-mode radios (derived from min/max)
-            var stDelay = (parseFloat(s.same_tab_delay_min)||0)>0 || (parseFloat(s.same_tab_delay_max)||0)>0;
-            var ntDelay = (parseFloat(s.new_tab_delay_min)||0)>0 || (parseFloat(s.new_tab_delay_max)||0)>0;
-
             // radios (fire change to refresh conditional rows)
             setRadio('geo_filter_mode', (s.geo_filter_mode==='blacklist')?'blacklist':'whitelist');
-            setRadio('same_tab_delay_mode', stDelay?'delay':'instant');
-            setRadio('new_tab_delay_mode', ntDelay?'delay':'instant');
+            setRadio('same_tab_delay_mode', show.same_tab_delay_mode);
+            setRadio('new_tab_delay_mode', show.new_tab_delay_mode);
             setRadio('what_to_redirect', s.what_to_redirect||'entire_website');
             setRadio('redirect_source', s.redirect_source||'provided');
 
@@ -4661,11 +5059,12 @@ function devdredi_settings_page()
             dd('redirect_type', s.redirect_type||'js');
             dd('links_mode', s.links_mode||'sequential');
             dd('open_mode', s.open_mode||'same_tab');
+            setStore('dd-open-mode-kept', show.open_mode_kept);
             dd('run_mode', s.run_mode||'unlimited');
             dd('fallback_mode', s.fallback_mode||'leave');
-            dd('revisit_delay_unit', unit);
-            dd('rf_matchby', (ro==='ip_ua')?'ip_ua':'ip');
-            dd('rf_freq', (ro==='never')?'always':((rev>0)?'window':'once'));
+            dd('revisit_delay_unit', show.revisit_delay_unit);
+            dd('rf_matchby', show.rf_matchby);
+            dd('rf_freq', show.rf_freq);
 
             // rebuild stateful list widgets + geo chips
             (window.DEVDREDI_REINIT||[]).forEach(function(fn){ try{ fn(); }catch(e){} });
@@ -4673,9 +5072,10 @@ function devdredi_settings_page()
 
             // footer + active row + the rule that Save/Run/Stop will target
             var ed = document.getElementById('dd-editing-rule'); if(ed) ed.value = id;
+            var mk = document.getElementById('dd-rule-mark'); if(mk) mk.value = s._mark||'';
             var nk = document.getElementById('dd-rule-nickname'); if(nk) nk.value = s.nickname||'';
             var rows = [].slice.call(document.querySelectorAll('.dd-rule-row'));
-            rows.forEach(function(r){ var on = (r===row); r.classList.toggle('is-active', on); var ni = r.querySelector('.dd-rule-name'); if (ni) { ni.readOnly = !on; ni.style.background = on ? '#fff' : '#f9fafb'; } });
+            rows.forEach(function(r){ var on = (r===row); r.classList.toggle('is-active', on); var ni = r.querySelector('.dd-rule-name'); if (ni) { var own = window.DEVDREDI_RULES[r.getAttribute('data-rule')]; if (own) ni.value = own.nickname||''; if (on) ni.name = 'dd_nick_input'; else ni.removeAttribute('name'); ni.readOnly = !on; ni.style.background = on ? '#fff' : '#f9fafb'; } });
             var pos = rows.indexOf(row)+1;
             var running = (s.plugin_state==='running');
             var btn = document.getElementById('devdredi-main-button');
@@ -4696,6 +5096,7 @@ function devdredi_settings_page()
                 var fd = new FormData(); fd.append('action','devdredi_set_active'); fd.append('rule', id); fd.append('_n', SWITCH_NONCE);
                 fetch(AJAX_URL, { method:'POST', credentials:'same-origin', body: fd });
             } catch(e){}
+            cleanForm = formText();
         }
 
         // Click anywhere on a rule row to switch (like tabs) — but leave the action buttons,
@@ -4705,6 +5106,8 @@ function devdredi_settings_page()
             var row = e.target.closest('.dd-rule-row'); if (!row) return;
             // Clicking the nickname field of the already-active rule should let you type, not re-switch.
             if (e.target.closest('.dd-rule-name') && row.classList.contains('is-active')) return;
+            if (row.classList.contains('is-active')) { e.preventDefault(); return; } // already open: filling it again would undo what was typed
+            if (!window.ddMayLose()) { e.preventDefault(); return; }
             var id = row.getAttribute('data-rule');
             var link = row.querySelector('.dd-rule-id');
             if (!id || !window.DEVDREDI_RULES || !window.DEVDREDI_RULES[id]) { if (link) window.location.href = link.href; return; }
@@ -4722,6 +5125,7 @@ function devdredi_settings_page()
             var id = row.getAttribute('data-rule');
             var link = row.querySelector('.dd-rule-id');
             if (!row.classList.contains('is-active')) {
+                if (!window.ddMayLose()) return;
                 if (!id || !window.DEVDREDI_RULES || !window.DEVDREDI_RULES[id]) { if (link) window.location.href = link.href; return; }
                 try { applyRule(id, row); }
                 catch (err) { if (link) window.location.href = link.href; return; }
@@ -4729,6 +5133,19 @@ function devdredi_settings_page()
             var mb = document.getElementById('devdredi-main-button');
             if (mb) mb.click();
         });
+
+        // While a rule is added, copied or deleted the editor waits: what is typed meanwhile would be lost in the switch.
+        var ruleBusy = false;
+        var ADMIN_URL = <?php echo wp_json_encode(admin_url('admin.php?page=devdome-redirect-manager')); ?>;
+        function freeze(on){ ruleBusy = on; var f = document.getElementById('devdredi-form'); if (f) { f.inert = on; f.style.opacity = on ? '0.6' : ''; } }
+        function openRule(id){ window.location.href = ADMIN_URL + (id ? '&rule=' + encodeURIComponent(id) : ''); }
+        // No clear answer: it may have been done. The stored list is read again, the action is never sent twice.
+        function unsure(editing){
+            freeze(false);
+            if (cleanForm !== null && formText() !== cleanForm) { window.alert('No clear answer from the server: the rule list may have changed or not. Nothing you typed was lost. Save it or copy it, then reload the page to see the rules as they are stored.'); return; }
+            openRule(editing);
+        }
+        function refused(res){ freeze(false); var t = res && typeof res.data === 'string' ? res.data : 'The server refused this.'; window.alert(t.charAt(0).toUpperCase() + t.slice(1)); }
 
         // Duplicate / delete with no full reload. The form is only re-applied when the
         // active (edited) rule actually changes, so unsaved edits aren't wiped by an other-delete.
@@ -4742,25 +5159,30 @@ function devdredi_settings_page()
             if (!rid) return;
             e.preventDefault();
             var editing = (document.getElementById('dd-editing-rule')||{}).value || '';
+            if (ruleBusy) return;
+            // the copy opens, and it is a copy of what is stored; deleting the open rule opens another one
+            if ((m[1] === 'duplicate' || rid === editing) && !window.ddMayLose()) return;
+            freeze(true);
             var fd = new FormData();
             fd.append('action','devdredi_rule_action'); fd.append('rm_action', m[1]);
             fd.append('rule', rid); fd.append('editing', editing); fd.append('_n', SWITCH_NONCE);
             fetch(AJAX_URL, { method:'POST', credentials:'same-origin', body: fd })
                 .then(function(r){ return r.json(); })
                 .then(function(res){
-                    if (res && res.data && res.data.code === 'limit') { devdredi_refreshLimitNote(); return; }
-                    if (!res || !res.success || !res.data) { window.location.href = a.href; return; }
+                    if (res && res.success === false) { refused(res); return; }
+                    if (!res || !res.success || !res.data) { unsure(editing); return; }
+                    freeze(false);
                     var d = res.data;
                     window.DEVDREDI_RULES = d.settings;
                     var list = document.getElementById('dd-rule-list');
-                    if (list) list.innerHTML = d.listHtml;
+                    if (list) window.ddRelist(d.listHtml);
                     if (d.active && d.active !== editing) {
                         var row = list ? list.querySelector('.dd-rule-row[data-rule="' + d.active + '"]') : null;
-                        if (row) { try { applyRule(d.active, row); } catch(err){ window.location.href = a.href; } }
+                        if (row) { try { applyRule(d.active, row); } catch(err){ openRule(d.active); } }
                     }
                     devdredi_refreshLimitNote();
                 })
-                .catch(function(){ window.location.href = a.href; });
+                .catch(function(){ unsure(editing); });
         });
 
         // Rules are unlimited; kept as a no-op because list-refresh handlers call it.
@@ -4771,23 +5193,25 @@ function devdredi_settings_page()
         if (addLink) {
             addLink.addEventListener('click', function(e){
                 e.preventDefault();
-                if (addLink.dataset.busy) return; addLink.dataset.busy = '1';
+                if (ruleBusy || !window.ddMayLose()) return;
+                var editing = (document.getElementById('dd-editing-rule')||{}).value || '';
+                freeze(true);
                 var fd = new FormData(); fd.append('action','devdredi_add_rule'); fd.append('_n', SWITCH_NONCE);
                 fetch(AJAX_URL, { method:'POST', credentials:'same-origin', body: fd })
                     .then(function(r){ return r.json(); })
                     .then(function(res){
-                        if (res && res.data && res.data.code === 'limit') { addLink.dataset.busy = ''; devdredi_refreshLimitNote(); return; }
-                        if (!res || !res.success || !res.data) { window.location.href = addLink.href; return; }
+                        if (res && res.success === false) { refused(res); return; }
+                        if (!res || !res.success || !res.data) { unsure(editing); return; }
+                        freeze(false);
                         var d = res.data;
                         window.DEVDREDI_RULES[d.id] = d.settings;
                         var list = document.getElementById('dd-rule-list');
-                        if (list) { list.innerHTML = d.listHtml; }
+                        if (list) { window.ddRelist(d.listHtml); }
                         var row = list ? list.querySelector('.dd-rule-row[data-rule="' + d.id + '"]') : null;
-                        if (row) { try { applyRule(d.id, row); } catch(err){ window.location.href = addLink.href; return; } try { row.scrollIntoView({ block:'nearest' }); } catch(_){} }
+                        if (row) { try { applyRule(d.id, row); } catch(err){ openRule(d.id); return; } try { row.scrollIntoView({ block:'nearest' }); } catch(_){} }
                         devdredi_refreshLimitNote();
-                        addLink.dataset.busy = '';
                     })
-                    .catch(function(){ window.location.href = addLink.href; });
+                    .catch(function(){ unsure(editing); });
             });
         }
     })();
@@ -4800,6 +5224,8 @@ function devdredi_settings_page()
             . '</div>';
         devdredi_admin_inline_js('(function(){var b=document.getElementById("devdredi-guard-banner"),a=document.querySelector(".dd-app");if(b&&a){a.insertBefore(b,a.firstChild);}})();');
     }
+    devdredi_page_rows(false);
+    unset($GLOBALS['devdredi_rule']);
     devdredi_db_guard_end();
 }
 

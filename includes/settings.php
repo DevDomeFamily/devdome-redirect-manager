@@ -43,26 +43,81 @@ function devdredi_scoped_name($name)
     return 'rule__' . devdredi_active_rule_id() . '__' . $name;
 }
 
+/** The settings that hold a list of values. Everything else is text and is read as it was typed ("i:42;" is no number). */
+function devdredi_is_array_setting($name)
+{
+    $parts = explode('__', (string) $name, 3);
+    return in_array(end($parts), array('rm_rules', 'run_weekdays', 'specific_times', 'kept_numbers', 'custom_domains', 'ip_list', 'ua_list', 'uu_list',
+        'ip_link_index', 'ip_redirected_once', 'last_redirects', 'stats_daily', 'rc_by_source', 'rc_by_dest', 'rc_by_referrer', 'rc_by_country', 'rc_by_found'), true);
+}
+
+/**
+ * One visitor, one moment: the rules are read once, before the first decision, so a change saved meanwhile never gives
+ * the old address with the new destination. The counters are not part of it, they are read and written live.
+ */
+function devdredi_visit_rows()
+{
+    global $wpdb;
+    unset($GLOBALS['devdredi_visit_rows']);
+    $live = array_values(array_diff(devdredi_io_excluded_suffixes(), array('plugin_state', 'start_time')));
+    $t = $wpdb->prefix . 'devdredi_settings';
+    // phpcs:disable WordPress.DB, PluginCheck.Security.DirectDB -- plugin's own settings table; $t from $wpdb->prefix; one %s per name.
+    for ($try = 0; $try < 2; $try++) {
+        $rows = $wpdb->get_results($wpdb->prepare("SELECT setting_name, setting_value FROM {$t} WHERE SUBSTRING_INDEX(setting_name, '__', -1) NOT IN (" . implode(',', array_fill(0, count($live), '%s')) . ')', $live), ARRAY_A);
+        if (is_array($rows) && $wpdb->last_error === '') {
+            break;
+        }
+        $rows = null;
+    }
+    // phpcs:enable WordPress.DB, PluginCheck.Security.DirectDB
+    if ($rows === null) {
+        return false; // read one by one, two versions of a rule could be mixed: this visitor is not redirected
+    }
+    $GLOBALS['devdredi_visit_rows'] = array('site' => $wpdb->prefix, 'live' => array_flip($live), 'rows' => array_column($rows, 'setting_value', 'setting_name'));
+    return true;
+}
+
+/** Is this setting answered from that one read? Not the counters, and not those of another site of the network. */
+function devdredi_in_visit_rows($name)
+{
+    global $wpdb;
+    $parts = explode('__', (string) $name, 3);
+    return isset($GLOBALS['devdredi_visit_rows']) && $GLOBALS['devdredi_visit_rows']['site'] === $wpdb->prefix && !isset($GLOBALS['devdredi_visit_rows']['live'][end($parts)]);
+}
+
 /** Direct (un-scoped) table read. */
 function devdredi_raw_get_setting($name, $default = '')
 {
     global $wpdb;
     $table_name = $wpdb->prefix . 'devdredi_settings';
+    $queried = false;
 
-    // phpcs:disable WordPress.DB, PluginCheck.Security.DirectDB -- plugin's own settings table; table name from $wpdb->prefix (no user input); values are prepared.
-    $value = $wpdb->get_var($wpdb->prepare(
-        "SELECT setting_value FROM $table_name WHERE setting_name = %s",
-        $name
-    ));
-    // phpcs:enable WordPress.DB, PluginCheck.Security.DirectDB
+    if (isset($GLOBALS['devdredi_buffer'][$name])) {
+        $value = $GLOBALS['devdredi_buffer'][$name]; // this change has written it already, the table has not got it yet
+    } elseif (isset($GLOBALS['devdredi_page_rows'])) {
+        $value = isset($GLOBALS['devdredi_page_rows'][$name]) ? $GLOBALS['devdredi_page_rows'][$name] : null; // one page = one moment
+    } elseif (devdredi_in_visit_rows($name)) {
+        $value = isset($GLOBALS['devdredi_visit_rows']['rows'][$name]) ? $GLOBALS['devdredi_visit_rows']['rows'][$name] : null;
+    } else {
+        $queried = true;
+        // phpcs:disable WordPress.DB, PluginCheck.Security.DirectDB -- plugin's own settings table; table name from $wpdb->prefix (no user input); values are prepared.
+        $value = $wpdb->get_var($wpdb->prepare(
+            "SELECT setting_value FROM $table_name WHERE setting_name = %s",
+            $name
+        ));
+        // phpcs:enable WordPress.DB, PluginCheck.Security.DirectDB
+    }
 
     if ($value === null) {
-        if ($wpdb->last_error !== '') {
+        if ($queried && $wpdb->last_error !== '') {
             $GLOBALS['devdredi_read_failed'] = true; // a failed read is not a missing row; the save screens refuse to write on it
         }
         return $default;
     }
 
+    if (!devdredi_is_array_setting($name)) {
+        return $value;
+    }
     // allowed_classes=false: stored settings are only scalar arrays (run_weekdays, ip_list, …);
     // never instantiate an object from stored data, so a poisoned value can't trigger PHP object
     // injection on the front-end read path even if a bad value slipped past the import guard.
@@ -84,21 +139,202 @@ function devdredi_raw_update_setting($name, $value)
     }
 
     $stored = is_array($value) ? serialize($value) : $value;
+    if (isset($GLOBALS['devdredi_buffer'])) {
+        $GLOBALS['devdredi_buffer'][$name] = (string) $stored; // published together by devdredi_buffer_commit()
+        return 1;
+    }
+    if (isset($GLOBALS['devdredi_page_rows'])) {
+        $GLOBALS['devdredi_page_rows'][$name] = (string) $stored;
+    }
+    if (devdredi_in_visit_rows($name)) {
+        $GLOBALS['devdredi_visit_rows']['rows'][$name] = (string) $stored;
+    }
     // INSERT ... ON DUPLICATE KEY UPDATE rather than $wpdb->replace(): REPLACE is a DELETE+INSERT
     // that can deadlock under the concurrent writes the front-end counters generate (and it churns
     // the row's auto-increment id). The upsert updates in place on the UNIQUE setting_name key.
     // phpcs:disable WordPress.DB, PluginCheck.Security.DirectDB -- plugin's own settings table; $table_name from $wpdb->prefix; values prepared.
-    $result = $wpdb->query($wpdb->prepare(
-        "INSERT INTO $table_name (setting_name, setting_value) VALUES (%s, %s)
-         ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)",
-        $name,
-        $stored
-    ));
+    $result = devdredi_locked(function () use ($wpdb, $table_name, $name, $stored) {
+        return $wpdb->query($wpdb->prepare(
+            "INSERT INTO $table_name (setting_name, setting_value) VALUES (%s, %s)
+             ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)",
+            $name,
+            $stored
+        ));
+    });
     if ($result === false) {
         $GLOBALS['devdredi_write_failed'] = true; // the save screens report this instead of "Settings saved!"
     }
     return $result;
     // phpcs:enable WordPress.DB, PluginCheck.Security.DirectDB
+}
+
+/**
+ * A change of a rule is collected first and published in one go: a visitor meets the old rule or the new one, never the
+ * new destination with the old address. Only rows that differ are written, so the counters of the rule stay out of it.
+ */
+function devdredi_buffer_begin()
+{
+    $GLOBALS['devdredi_buffer'] = array();
+    $GLOBALS['devdredi_buffer_then'] = array();
+}
+
+function devdredi_buffer_drop()
+{
+    unset($GLOBALS['devdredi_buffer'], $GLOBALS['devdredi_buffer_then']);
+}
+
+/** Something outside the settings rows that belongs to the change: runs with it, inside the same transaction. */
+function devdredi_buffer_then($do)
+{
+    if (!isset($GLOBALS['devdredi_buffer'])) {
+        return false;
+    }
+    $GLOBALS['devdredi_buffer_then'][] = $do;
+    return true;
+}
+
+/** The stored text of these settings (missing ones left out), or null when they cannot be read. */
+function devdredi_stored_rows(array $names)
+{
+    global $wpdb;
+    if (!$names) {
+        return array();
+    }
+    $t = $wpdb->prefix . 'devdredi_settings';
+    // phpcs:disable WordPress.DB, PluginCheck.Security.DirectDB -- plugin's own settings table; $t from $wpdb->prefix; one %s per name.
+    $rows = $wpdb->get_results($wpdb->prepare("SELECT setting_name, setting_value FROM {$t} WHERE setting_name IN (" . implode(',', array_fill(0, count($names), '%s')) . ')', $names), ARRAY_A);
+    // phpcs:enable WordPress.DB, PluginCheck.Security.DirectDB
+    if (!is_array($rows) || $wpdb->last_error !== '') {
+        return null;
+    }
+    $out = array();
+    foreach ($rows as $row) {
+        $out[$row['setting_name']] = (string) $row['setting_value'];
+    }
+    return $out;
+}
+
+/** Publish what was collected. True = stored; false = nothing changed; null = a part changed and could not be put back. */
+function devdredi_buffer_commit()
+{
+    global $wpdb;
+    $writes = isset($GLOBALS['devdredi_buffer']) ? $GLOBALS['devdredi_buffer'] : array();
+    $then   = isset($GLOBALS['devdredi_buffer_then']) ? $GLOBALS['devdredi_buffer_then'] : array();
+    devdredi_buffer_drop();
+    if (!empty($GLOBALS['devdredi_write_failed']) || !empty($GLOBALS['devdredi_read_failed']) || devdredi_db_guard_active()) {
+        return false;
+    }
+    $before = devdredi_stored_rows(array_map('strval', array_keys($writes)));
+    if ($before === null) {
+        return false;
+    }
+    foreach ($writes as $name => $value) {
+        if (isset($before[$name]) && $before[$name] === $value) {
+            unset($writes[$name]);
+        }
+    }
+    $names = array_map('strval', array_keys($writes));
+    // phpcs:disable WordPress.DB, PluginCheck.Security.DirectDB -- transaction control and the undo in the plugin's own settings table
+    if ($wpdb->query('START TRANSACTION') === false) {
+        return false;
+    }
+    $GLOBALS['devdredi_in_txn'] = true;
+    if (!devdredi_lock_hold()) { // a save that slept longer than its lock publishes nothing, and undoes nothing: what is stored now is somebody else's
+        unset($GLOBALS['devdredi_in_txn']);
+        $GLOBALS['devdredi_write_failed'] = true;
+        $wpdb->query('ROLLBACK');
+        return false;
+    }
+    $ok = true;
+    foreach ($writes as $name => $value) {
+        $ok = $ok && devdredi_raw_update_setting($name, $value) !== false;
+    }
+    foreach ($then as $do) {
+        if ($ok) {
+            $do();
+            $ok = empty($GLOBALS['devdredi_write_failed']);
+        }
+    }
+    unset($GLOBALS['devdredi_in_txn']);
+    if ($ok && $wpdb->query('COMMIT') !== false) {
+        return true;
+    }
+    $GLOBALS['devdredi_write_failed'] = true;
+    devdredi_db_guard_rebase(); // the undo is not refused by the failure it undoes
+    $wpdb->query('ROLLBACK');
+    $now = devdredi_stored_rows($names);
+    $was = array_intersect_key($before, $writes);
+    if ($now !== null) {
+        ksort($now);
+        ksort($was);
+        if ($now === $was) {
+            return false;
+        }
+    }
+    // A table type that cannot roll back: the old values are put back by hand, as long as nobody else is writing.
+    $t = $wpdb->prefix . 'devdredi_settings';
+    $back = true;
+    foreach ($names as $name) {
+        if (!devdredi_lock_hold()) {
+            return null;
+        }
+        $back = (isset($was[$name])
+            ? devdredi_raw_update_setting($name, $was[$name]) !== false
+            : $wpdb->query($wpdb->prepare("DELETE FROM {$t} WHERE setting_name = %s", $name)) !== false) && $back;
+    }
+    // phpcs:enable WordPress.DB, PluginCheck.Security.DirectDB
+    return $back ? false : null;
+}
+
+/** The settings page is built from one read of the table: every field, the rule id and its mark belong to the same moment. */
+function devdredi_page_rows($hold)
+{
+    global $wpdb;
+    unset($GLOBALS['devdredi_page_rows']);
+    if (!$hold) {
+        return;
+    }
+    $t = $wpdb->prefix . 'devdredi_settings';
+    $rows = $wpdb->get_results("SELECT setting_name, setting_value FROM {$t}", ARRAY_A); // phpcs:ignore WordPress.DB, PluginCheck.Security.DirectDB -- plugin's own settings table; $t from $wpdb->prefix
+    if (is_array($rows) && $wpdb->last_error === '') {
+        $map = array();
+        foreach ($rows as $row) {
+            $map[$row['setting_name']] = (string) $row['setting_value'];
+        }
+        $GLOBALS['devdredi_page_rows'] = $map;
+    }
+}
+
+/** Entries saved by a version before 1.6.1, which deleted every %XX from them. Null = the whole rule was saved by such a version. */
+function devdredi_old_entries($rid)
+{
+    $old = devdredi_raw_get_setting('rule__' . $rid . '__old_entries', null);
+    return $old === null ? null : array_filter(explode("\n", (string) $old), 'strlen');
+}
+
+/** The lists whose entries older versions shortened. */
+function devdredi_old_entry_lists($rid)
+{
+    $out = array();
+    foreach (array('custom_links_list', 'selected_links_list', 'never_uas') as $key) {
+        $out = array_merge($out, array_filter(array_map('trim', explode("\n", (string) devdredi_raw_get_setting('rule__' . $rid . '__' . $key, ''))), 'strlen'));
+    }
+    return $out;
+}
+
+/** Call with what devdredi_old_entry_lists() answered before the change: an entry that was there stays an old one, a new one is exact. */
+function devdredi_keep_old_entries($rid, array $before)
+{
+    $old = devdredi_old_entries($rid);
+    $keep = array_intersect($old === null ? $before : $old, devdredi_old_entry_lists($rid));
+    return devdredi_raw_update_setting('rule__' . $rid . '__old_entries', implode("\n", array_unique(array_filter($keep, function ($e) { return strpos($e, '%') === false; }))));
+}
+
+/** Was this entry of the current rule saved by such a version? */
+function devdredi_is_old_entry($entry)
+{
+    $old = devdredi_old_entries(devdredi_active_rule_id());
+    return $old === null || in_array(trim((string) $entry), $old, true);
 }
 
 function devdredi_get_setting($name, $default = '')
@@ -157,6 +393,15 @@ function devdredi_new_rule_id($existing_ids)
     return $id;
 }
 
+/** The copy behind Duplicate: it never starts running and carries no statistics. */
+function devdredi_copy_rule_stopped($from, $to)
+{
+    return devdredi_copy_rule_settings($from, $to)
+        && devdredi_raw_update_setting('rule__' . $to . '__plugin_state', 'stopped') !== false
+        && devdredi_raw_update_setting('rule__' . $to . '__start_time', 0) !== false
+        && devdredi_ability_as_rule($to, 'devdredi_reset_stats') !== false;
+}
+
 /** Copy every rule__<from>__* setting row to rule__<to>__*. */
 function devdredi_copy_rule_settings($from, $to)
 {
@@ -172,11 +417,14 @@ function devdredi_copy_rule_settings($from, $to)
     if (!is_array($rows) || $wpdb->last_error !== '') {
         return false;
     }
-    $ok = true;
-    foreach ($rows as $row) {
-        $suffix = substr($row['setting_name'], strlen($prefix));
-        $ok = devdredi_raw_update_setting('rule__' . $to . '__' . $suffix, $row['setting_value']) !== false && $ok;
-    }
+    $ok = devdredi_locked(function () use ($rows, $prefix, $to) {
+        foreach ($rows as $row) {
+            if (devdredi_raw_update_setting('rule__' . $to . '__' . substr($row['setting_name'], strlen($prefix)), $row['setting_value']) === false) {
+                return false;
+            }
+        }
+        return true;
+    });
     if (!$ok) {
         devdredi_delete_rule_settings($to); // no half-copied rule left behind
     }
@@ -189,10 +437,12 @@ function devdredi_delete_rule_settings($id)
     global $wpdb;
     $t = $wpdb->prefix . 'devdredi_settings';
     // phpcs:disable WordPress.DB, PluginCheck.Security.DirectDB -- plugin's own settings table; $t from $wpdb->prefix; LIKE value prepared.
-    $deleted = $wpdb->query($wpdb->prepare(
-        "DELETE FROM $t WHERE setting_name LIKE %s",
-        $wpdb->esc_like('rule__' . $id . '__') . '%'
-    ));
+    $deleted = devdredi_locked(function () use ($wpdb, $t, $id) {
+        return $wpdb->query($wpdb->prepare(
+            "DELETE FROM $t WHERE setting_name LIKE %s",
+            $wpdb->esc_like('rule__' . $id . '__') . '%'
+        ));
+    });
     // phpcs:enable WordPress.DB, PluginCheck.Security.DirectDB
     return $deleted !== false;
 }

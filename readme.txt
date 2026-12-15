@@ -4,7 +4,7 @@ Tags: url rotator, link rotator, geo redirect, geotargeting, device redirect
 Requires at least: 5.6
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.6.0
+Stable tag: 1.6.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -262,6 +262,24 @@ Those two build inputs are not included in the distributed package. Ask for them
 5. Scheduling: run a redirect rule between dates and times in your timezone.
 
 == Changelog ==
+
+= 1.6.1 =
+* Save works again when a field that is hidden at the moment holds a value the browser does not accept. Before, pressing Save did nothing and gave no reason.
+* A value that cannot be stored as typed (a delay over the limit, an incomplete time, an invalid domain, address or date) is named on the screen after the save. Before, it was changed or dropped silently.
+* Text typed into a list field, the transit domain or the bypass link is added when you press Save, also without pressing Add first.
+* A rule changed in another tab or by an AI agent is no longer overwritten by an older open page: the save says so first. A form that reaches the server only in part is refused.
+* A save is stored as a whole or not at all, and says so when the database refuses it. A visitor who arrives during a save gets the old rule or the new one, never a mix.
+* Adding, copying or deleting a rule never runs twice when the answer gets lost, and a dragged order never undoes the order someone else saved meanwhile.
+* A new entry /sale no longer matches /sale. or /sale, with a sign at the end. Entries saved before keep matching both.
+* Deleting the plugin on a network removes its data from every site.
+* Delays, the repeat window and the tab choice keep their numbers while another option is in use.
+* Opening another rule asks first when the open one has changes that are not saved.
+* %20 and similar codes in an address, a link part or a browser string are stored as typed.
+* A destination no browser can open (a wrong IP address, port or host name, a user name in the address) is refused. Destinations on other ports redirect.
+* A copied rule starts stopped and with empty statistics. Before, the copy of a running rule was live at once.
+* An entry with a query value that ends in a slash matches only its own address, and an entry such as /shop?filter[]=blue matches itself.
+* CSV import names a line whose pattern does not work instead of adding it. An imported source keeps its host when the rule is saved.
+* Shared DevDome library 1.7.19.
 
 = 1.6.0 =
 * Shared DevDome library 1.7.18.

@@ -75,6 +75,17 @@ function devdredi_device_type()
     return 'desktop';
 }
 
+/** The run that began at $start_time is over. A run started again meanwhile has another start time, and a rule without an end is no timed run: both go on. */
+function devdredi_expire_run($start_time) {
+    global $wpdb;
+    $t = $wpdb->prefix . 'devdredi_settings';
+    $start = devdredi_scoped_name('start_time');
+    // phpcs:disable WordPress.DB, PluginCheck.Security.DirectDB -- plugin's own settings table; $t from $wpdb->prefix; both rows in one statement
+    $wpdb->query($wpdb->prepare("UPDATE {$t} a JOIN {$t} b ON b.setting_name = %s AND b.setting_value = %s JOIN {$t} c ON c.setting_name = %s AND c.setting_value = 'set_time' SET a.setting_value = 'stopped' WHERE a.setting_name = %s", $start, (string) $start_time, devdredi_scoped_name('run_mode'), devdredi_scoped_name('plugin_state')));
+    $wpdb->query($wpdb->prepare("UPDATE {$t} SET setting_value = '0' WHERE setting_name = %s AND setting_value = %s", $start, (string) $start_time));
+    // phpcs:enable WordPress.DB, PluginCheck.Security.DirectDB
+}
+
 function devdredi_check_status_and_schedule() {
     $plugin_state = devdredi_get_setting('plugin_state', 'stopped');
     $run_mode = devdredi_effective_run_mode();
@@ -87,8 +98,7 @@ function devdredi_check_status_and_schedule() {
         if ($start_time > 0 && $runtime_minutes > 0) {
             $end_time = $start_time + ($runtime_minutes * 60);
             if ($now >= $end_time) {
-                devdredi_update_setting('plugin_state', 'stopped');
-                devdredi_update_setting('start_time', 0);
+                devdredi_expire_run($start_time);
                 return false;
             }
         }
@@ -389,7 +399,7 @@ function devdredi_pick_link(array $links, $mode='sequential', $visitor_key='', $
             $port = isset($base_parts['port']) ? (":" . $base_parts['port']) : '';
             $base_path = rtrim($base_parts['path'] ?? '', '/');
             
-            $request_uri = sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '/' ) );
+            $request_uri = esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ?? '/' ) );
             $uri_parts = wp_parse_url($request_uri);
             $current_path = $uri_parts['path'] ?? '/';
             $query = isset($uri_parts['query']) ? ('?' . $uri_parts['query']) : '';
@@ -420,7 +430,8 @@ function devdredi_resolve_redirect_target( $raw_url ) {
         }
     }
 
-    if ( function_exists('wp_http_validate_url') && ! wp_http_validate_url( $url ) ) return '';
+    // WordPress checks addresses for its own requests and allows three ports only; a visitor's browser opens any port.
+    if ( function_exists('wp_http_validate_url') && ! wp_http_validate_url( preg_replace( '~^(https?://[^/?#@:]+):\d+~i', '$1', $url ) ) ) return '';
 
     $parts = wp_parse_url($url);
     if (!empty($parts['host']) && function_exists('idn_to_ascii')) {
@@ -436,7 +447,7 @@ function devdredi_resolve_redirect_target( $raw_url ) {
              . (isset($parts['fragment'])?'#'.$parts['fragment']:'');
     }
 
-    $here = ( is_ssl() ? 'https://' : 'http://' ) . sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) ) . sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
+    $here = ( is_ssl() ? 'https://' : 'http://' ) . sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) ) . esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
     if ( rtrim( $here, '/' ) === rtrim( $url, '/' ) ) return '';
 
 
@@ -448,7 +459,27 @@ function devdredi_home_path() {
     return '/' . trim((string) wp_parse_url(home_url('/'), PHP_URL_PATH), '/');
 }
 
+/**
+ * Does this list entry cover the request? The address is compared as it came in, with its %20. Versions before 1.6.1
+ * deleted every %XX from a saved entry and from the request alike; an entry saved then still has to match. An entry
+ * saved since is matched exactly: /MyFile is not /My%20File.
+ */
 function devdredi_check_url_match($pattern, $current_full_url, $current_path, $current_host) {
+    if (devdredi_url_match_one($pattern, $current_full_url, $current_path, $current_host)) {
+        return true;
+    }
+    // Older versions also left out a comma, period, semicolon or colon at the end of an address.
+    $ends = function ($url) { return (bool) preg_match('~[,.;:]/*$~', explode('?', explode('#', (string) $url)[0])[0]); };
+    $cut  = strpos((string) $current_full_url, '%') !== false && strpos((string) $pattern, '%') === false;
+    if ((!$cut && !$ends(trim((string) $pattern)) && !$ends($current_full_url)) || !devdredi_is_old_entry($pattern)) {
+        return false;
+    }
+    return devdredi_url_match_one($pattern, $current_full_url, $current_path, $current_host, true)
+        || ($cut && devdredi_url_match_one($pattern, sanitize_text_field($current_full_url), sanitize_text_field($current_path), $current_host, true));
+}
+
+/** One comparison. $loose = the way versions before 1.6.1 compared: ",.;:" at the end do not count. */
+function devdredi_url_match_one($pattern, $current_full_url, $current_path, $current_host, $loose = false) {
     if (empty($pattern)) return false;
     $item = trim($pattern);
     if ($item === "") return false;
@@ -471,20 +502,22 @@ function devdredi_check_url_match($pattern, $current_full_url, $current_path, $c
         parse_str((string) wp_parse_url($item, PHP_URL_QUERY), $want);
         parse_str((string) wp_parse_url($current_full_url, PHP_URL_QUERY), $have);
         foreach ($want as $k => $v) {
-            if (!isset($have[$k]) || !is_scalar($v) || !is_scalar($have[$k]) || (string) $have[$k] !== (string) $v) {
+            if (!isset($have[$k]) || $have[$k] !== $v) { // text, or the list of a ?filter[]=
                 return false;
             }
         }
     }
 
-    $is_category = (substr($item, -1) === '/');
+    $is_category = substr($item, -1) === '/' && substr(explode('?', $item)[0], -1) === '/'; // a slash in a query value alone says nothing about the path
 
-     $norm_path = function($p) {
+     $norm_path = function($p) use ($loose) {
          if (empty($p)) return "/";
          $p = explode('?', $p)[0];
          $p = trim($p);
-         $p = rtrim($p, "/,.;:");
+         $p = rtrim($p, $loose ? "/,.;:" : "/");
          if ($p === "" || $p === "/") return "/";
+         // Other letters are %XX in a request, whichever way the entry spells them.
+         $p = preg_replace_callback('/[\x80-\xff]/', function ($c) { return rawurlencode($c[0]); }, $p);
          return "/" . trim(strtolower($p), "/");
      };
 
@@ -622,7 +655,7 @@ function devdredi_handle_fallback() {
         // relative values so a bad stored setting can't turn the fallback into an open/XSS vector.
         $fallback_url = esc_url_raw( trim( (string) $fallback_url ), array( 'http', 'https' ) );
         if (!empty($fallback_url)) {
-            $request_uri = sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
+            $request_uri = esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
             if (preg_match('/\.(jpg|jpeg|png|gif|ico|css|js|svg|woff|woff2|ttf|eot|webp|mp4|pdf|zip)$/i', $request_uri)) {
                 return;
             }
@@ -992,7 +1025,7 @@ function devdredi_request_matches_rule($current_full_url, $current_path, $curren
  * everyone else until the cache expires.
  */
 function devdredi_send_nocache_immunity() {
-    $cs_uri = sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
+    $cs_uri = esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
     if (preg_match('/\.(jpg|jpeg|png|gif|ico|css|js|svg|woff|woff2|ttf|eot|webp|mp4|pdf|zip)$/i', $cs_uri)) {
         return;
     }
@@ -1021,9 +1054,13 @@ add_action('template_redirect', function(){
     // Build the live URL from the request host + URI directly. home_url(add_query_arg(null,null))
     // re-prepends the site's home path, so on a subdirectory install it doubles the prefix
     // (/blog/blog/post) and Custom/Selected-page matches never fire.
-    $current_path = sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
+    $current_path = esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
     $current_host = sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) );
     $current_full_url = ( is_ssl() ? 'https://' : 'http://' ) . $current_host . $current_path;
+
+    if (!devdredi_visit_rows()) { // everything below is decided on the rules of this one moment
+        return;
+    }
 
     // Multi-rule: pick the first rule (by priority) that is running, in schedule, and
     // matches this request. That rule then runs below — each rule is fully independent.
@@ -1073,7 +1110,7 @@ add_action('template_redirect', function(){
     unset($GLOBALS['devdredi_pattern_groups']);
 
     $what_to_redirect = devdredi_get_setting('what_to_redirect', 'entire_website');
-    $current_path = sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
+    $current_path = esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
     $current_host = sanitize_text_field( wp_unslash( $_SERVER['HTTP_HOST'] ?? '' ) );
 
     // Gate by "What To Redirect". ONLY the chosen mode's data is honored — lists saved for
@@ -1281,7 +1318,7 @@ add_action('template_redirect', function(){
 
 
     if ($what_to_redirect !== 'selected_existing') {
-        $req_uri = sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
+        $req_uri = esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ?? '' ) );
         if (preg_match('/\.(jpg|jpeg|png|gif|ico|css|js|svg|woff|woff2|ttf|eot|webp|mp4|pdf|zip)$/i', $req_uri)) {
             devdredi_track_visit($current_full_url);
             $devdredi_redirect_tracking_done = true;
@@ -1313,7 +1350,7 @@ add_action('template_redirect', function(){
             devdredi_handle_fallback();
             return;
         }
-        $req = sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ?? '/' ) );
+        $req = esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ?? '/' ) );
         if ($req === '') {
             $req = '/';
         }
@@ -1921,7 +1958,7 @@ function devdredi_referrer_engines_for_running_rules()
     $saved = isset($GLOBALS['devdredi_rule']) ? $GLOBALS['devdredi_rule'] : null;
     $out   = array();
     $host  = sanitize_text_field(wp_unslash($_SERVER['HTTP_HOST'] ?? ''));
-    $path  = sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'] ?? ''));
+    $path  = esc_url_raw(wp_unslash($_SERVER['REQUEST_URI'] ?? ''));
     $full  = (is_ssl() ? 'https://' : 'http://') . $host . $path;
     $GLOBALS['devdredi_outside_bootstrap'] = false;
     $GLOBALS['devdredi_utm_bootstrap'] = array();
