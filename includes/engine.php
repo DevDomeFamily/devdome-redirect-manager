@@ -688,7 +688,7 @@ function devdredi_referrer_list($raw = null)
         $e = preg_replace('#^[a-z][a-z0-9+.-]*://#', '', $e); // scheme
         $e = preg_replace('#[/?\#].*$#', '', $e);              // path / query
         $e = preg_replace('#^www\.#', '', $e);
-        $e = preg_replace('#[^a-z0-9.\-]#', '', $e);
+        $e = preg_replace('#[^a-z0-9._\-]#', '', $e);
         $e = trim($e, '.');
         if ($e !== '') {
             $out[$e] = 1;
@@ -719,7 +719,7 @@ function devdredi_referrer_entry_matches($host, $entry)
  */
 function devdredi_referrer_host()
 {
-    $forced = isset($_GET['dd_rm_ref']) ? strtolower(preg_replace('#[^a-z0-9.\-]#i', '', sanitize_text_field(wp_unslash($_GET['dd_rm_ref'])))) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- public read-only redirect gate, host-validated and matched against the rule's own list
+    $forced = isset($_GET['dd_rm_ref']) ? strtolower(preg_replace('#[^a-z0-9._\-]#i', '', sanitize_text_field(wp_unslash($_GET['dd_rm_ref'])))) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- public read-only redirect gate, host-validated and matched against the rule's own list
     if ($forced !== '') {
         $host = $forced;
     } else {
@@ -744,7 +744,7 @@ function devdredi_arrived_from_outside()
 {
     $own = preg_replace('#^www\.#', '', strtolower((string) wp_parse_url(home_url(), PHP_URL_HOST)));
     if (isset($_GET['dd_rm_ref'])) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- public front-end marker, read only
-        $forced = strtolower(preg_replace('#[^a-z0-9.\-]#i', '', sanitize_text_field(wp_unslash($_GET['dd_rm_ref'])))); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+        $forced = strtolower(preg_replace('#[^a-z0-9._\-]#i', '', sanitize_text_field(wp_unslash($_GET['dd_rm_ref'])))); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
         if ($forced === 'none') {
             return true;
         }
@@ -785,7 +785,7 @@ function devdredi_referrer_utm_entry()
     }
     // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- public read-only campaign label, reduced to host characters and matched against the rule's own list
     $utm = (isset($_GET['utm_source']) && is_string($_GET['utm_source'])) ? strtolower(substr(sanitize_text_field(wp_unslash($_GET['utm_source'])), 0, 100)) : '';
-    $utm = preg_replace('#^www\.#', '', (string) preg_replace('#[^a-z0-9.\-]#', '', $utm));
+    $utm = preg_replace('#^www\.#', '', (string) preg_replace('#[^a-z0-9._\-]#', '', $utm));
     if ($utm === '') {
         return '';
     }
@@ -2019,9 +2019,9 @@ function devdredi_print_referrer_bootstrap()
     $js = <<<'JS'
 (function(){try{
   var sp=new URLSearchParams(location.search);
-  if(sp.has('dd_rm_ref')){sp.delete('dd_rm_ref');var c=location.pathname+(sp.toString()?('?'+sp.toString()):'')+location.hash;try{history.replaceState(null,document.title,c);}catch(e){}return;}
+  if(sp.has('dd_rm_ref')){window.devdrediRef=sp.get('dd_rm_ref');sp.delete('dd_rm_ref');var c=location.pathname+(sp.toString()?('?'+sp.toString()):'')+location.hash;try{history.replaceState(null,document.title,c);}catch(e){}return;}
   var O=__DEVDREDI_OUTSIDE__;
-  var us=(sp.get('utm_source')||'').toLowerCase().replace(/[^a-z0-9.\-]/g,'').replace(/^www\./,''),um='';
+  var us=(sp.get('utm_source')||'').toLowerCase().replace(/[^a-z0-9._\-]/g,'').replace(/^www\./,''),um='';
   if(us){__DEVDREDI_UTM__.some(function(d){if(us===d||us===d.split('.')[0]){um=d;return true;}return false;});}
   var ref=document.referrer||'';
   if(!ref){if(!O&&!um)return;var u0=new URL(location.href);u0.searchParams.set('dd_rm_ref','none');location.replace(u0.toString());return;}

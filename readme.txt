@@ -4,7 +4,7 @@ Tags: url rotator, link rotator, geo redirect, geotargeting, device redirect
 Requires at least: 5.6
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.6.1
+Stable tag: 1.6.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -217,7 +217,7 @@ New rules start stopped unless requested otherwise. Updates are all or nothing. 
 
 **Error reports (`devdome.com`), only when you press "Report this error" on an error message.** The plugin sends the error text, the plugin, bundled library, WordPress and PHP versions, whether the site is a multisite, the site locale, the screen you were on, your site address, the generated site ID, your DevDome account ID if the site is connected, and your admin e-mail (so support can reply) to `https://devdome.com/api/plugin/error-report`. No redirect rules, visitor data or statistics are included. Nothing is sent unless you press the button. DevDome: [Terms of Service](https://devdome.com/terms-of-service), [Privacy Policy](https://devdome.com/privacy-policy).
 
-**Plugin catalog (`devdome.com`).** The DevDome Dashboard in wp-admin fetches the list of DevDome plugins (names, descriptions, logos, links, WordPress.org slugs) from `https://devdome.com/wp-plugins/catalog.json` at most once every 12 hours. Only the bundled core version is sent; no site or visitor data.
+**Plugin catalog (`devdome.com`).** The DevDome Dashboard in wp-admin fetches the list of DevDome plugins (names, descriptions, logos, links, WordPress.org slugs) from `https://devdome.com/wp-plugins/catalog.json` at most once every 12 hours, or after one hour when a fetch failed. Only the bundled core version is sent; no site or visitor data.
 
 The plugin can also talk to the DevDome services below, all optional. Service provider for every service here: DevDome. Terms of service: https://devdome.com/terms-of-service . Privacy policy: https://devdome.com/privacy-policy .
 
@@ -262,6 +262,12 @@ Those two build inputs are not included in the distributed package. Ask for them
 5. Scheduling: run a redirect rule between dates and times in your timezone.
 
 == Changelog ==
+
+= 1.6.2 =
+* Fixed: when a cached page reloads once to apply a rule, DevDome Analytics keeps the site the visitor came from.
+* Fixed: an app whose name has an underscore can be listed under Referring websites and is recognised after that reload.
+* Fixed: a database error of another plugin could show up as a Redirect Manager error.
+* Database error messages no longer repeat the saved data.
 
 = 1.6.1 =
 * Save works again when a field that is hidden at the moment holds a value the browser does not accept. Before, pressing Save did nothing and gave no reason.

@@ -1250,7 +1250,7 @@ function devdredi_settings_page()
         $referrer_lines = devdredi_posted_lines('referrer_list', 'dd_ref_input');
         $referrer_ok = function ($line) { // the same cleaning as devdredi_referrer_list(); a line that would lose a letter in it is no address
             $e = preg_replace(array('#^[a-z][a-z0-9+.-]*://#', '#[/?\#].*$#', '#^www\.#'), '', strtolower(trim($line)));
-            return trim($e, '.') !== '' && !preg_match('/[^a-z0-9.\-]/', $e);
+            return trim($e, '.') !== '' && !preg_match('/[^a-z0-9._\-]/', $e);
         };
         devdredi_update_setting('referrer_list', implode("\n", devdredi_referrer_list(implode("\n", array_filter($referrer_lines, $referrer_ok)))));
         // "Only on selected pages": the picked URLs are the URLs To Redirect picker's list (selected_links_list).
@@ -2489,11 +2489,11 @@ function devdredi_settings_page()
                 var rfStore = document.getElementById('dd-referrer-list');
                 var rfEntered = document.getElementById('dd-ref-entered');
                 if (rfInput && rfAdd && rfList && rfStore) {
-                    // Mirrors devdredi_referrer_list(): lower case, no scheme, no path or query, no www., letters digits dots and hyphens.
+                    // Mirrors devdredi_referrer_list(): lower case, no scheme, no path or query, no www., letters digits dots hyphens and underscores (app names have them).
                     var rfNormalize = function (raw) {
                         var v = (raw || '').trim().toLowerCase();
                         v = v.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').replace(/[\/?#].*$/, '').replace(/^www\./, '');
-                        return /[^a-z0-9.\-]/.test(v) ? '' : v.replace(/^\.+|\.+$/g, ''); // a line that would lose a letter is no address
+                        return /[^a-z0-9._\-]/.test(v) ? '' : v.replace(/^\.+|\.+$/g, ''); // a line that would lose a letter is no address
                     };
                     var rfParse = function (text) {
                         var out = [];

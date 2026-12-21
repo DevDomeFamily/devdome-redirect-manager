@@ -16,12 +16,63 @@ defined('ABSPATH') || exit;
 
 $GLOBALS['devdredi_db_guard'] = array('errors' => array(), 'count' => 0, 'last' => '', 'mark' => 0, 'open' => 0, 'pending' => false);
 
+/**
+ * Did the last failed query read or write a table of ANOTHER plugin? Such a failure (a listener on our save with a
+ * broken table of its own) is not ours to report. Only a table that is neither WordPress's nor a DevDome one counts as
+ * foreign; everything else, a statement without a table included, stays ours.
+ */
+function devdredi_db_guard_foreign()
+{
+    global $wpdb;
+    $sql = isset($GLOBALS['devdredi_db_guard']['sql']) ? $GLOBALS['devdredi_db_guard']['sql'] : '';
+    if ('' === $sql || empty($wpdb->base_prefix) || !method_exists($wpdb, 'tables')
+        || !preg_match('/\b(?:FROM|INTO|UPDATE|JOIN|TABLE)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?`?([A-Za-z0-9_$]+)/i', $sql, $m)) {
+        return false;
+    }
+    if ( $m[1] === $wpdb->options ) {
+        return ! devdredi_db_guard_own_option( $sql );
+    }
+    return 0 === strpos($m[1], $wpdb->base_prefix) && false === strpos($m[1], 'devd') && !in_array($m[1], $wpdb->tables('all'), true);
+}
+
+/**
+ * Is this a row of the options table that is ours or the DevDome connection's? Only the NAME of the row counts: our name
+ * inside a value another plugin stores does not make it ours. A query without a name in it stays ours.
+ */
+function devdredi_db_guard_own_option( $query ) {
+    $texts = array(); // every quoted text of the query, by number
+    $bare  = preg_replace_callback( '/\'((?:[^\'\\\\]++|\\\\.)*+)\'|"((?:[^"\\\\]++|\\\\.)*+)"/s', function ( $m ) use ( &$texts ) {
+        $texts[] = isset( $m[2] ) ? $m[2] : $m[1];
+        return "'" . ( count( $texts ) - 1 ) . "'";
+    }, $query );
+    if ( null === $bare ) {
+        return true; // too large to take apart: not known, so it counts
+    }
+    $names = array();
+    if ( preg_match_all( "/option_name`?\s*(?:=|LIKE|IN\s*\()\s*((?:'\d+'[\s,]*)+)/i", $bare, $m ) ) {
+        preg_match_all( "/'(\d+)'/", implode( ' ', $m[1] ), $n );
+        $names = $n[1];
+    }
+    if ( preg_match( "/^\s*(?:INSERT|REPLACE)\b[^(]*\(\s*`?option_name`?[^)]*\)\s*VALUES\s*\(\s*'(\d+)'/i", $bare, $m ) ) {
+        $names[] = $m[1];
+    }
+    if ( ! $names ) {
+        return true;
+    }
+    foreach ( $names as $i ) {
+        if ( preg_match( '/^(?:_(?:site_)?transient_(?:timeout_)?)?(?:devdredi_|devdcorev1_|devdome_site_id|devdome_site_token)/', str_replace( '\\', '', $texts[ (int) $i ] ) ) ) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /** Record the pending $wpdb->last_error once (internal). */
 function devdredi_db_guard_sync()
 {
     global $wpdb;
     $g = &$GLOBALS['devdredi_db_guard'];
-    if (isset($wpdb->last_error) && (string) $wpdb->last_error !== '' && empty($g['pending'])) {
+    if (isset($wpdb->last_error) && (string) $wpdb->last_error !== '' && empty($g['pending']) && !devdredi_db_guard_foreign()) {
         $g['count'] = (int) $g['count'] + 1; // the counter never saturates; the list below is diagnostic
         $g['last']  = (string) $wpdb->last_error;
         if (count($g['errors']) < 50) {
@@ -36,6 +87,7 @@ function devdredi_db_guard_record($query)
 {
     devdredi_db_guard_sync();
     $GLOBALS['devdredi_db_guard']['pending'] = false; // a new query starts; its own error is fresh
+    $GLOBALS['devdredi_db_guard']['sql'] = (string) $query;
     return $query;
 }
 
@@ -129,10 +181,23 @@ function devdredi_redact_text($text)
     return $text;
 }
 
+/**
+ * A database error without the data in it. MySQL quotes what it complains about, and that can be something a visitor or
+ * the owner typed, quotes of its own included: only the name of one of our own tables is kept, everything from the first
+ * other quote on goes.
+ */
+function devdredi_db_error_text( $error ) {
+    $e = preg_replace( '/\s+/', ' ', (string) $error );
+    $e = preg_replace( array( "/\bcan't\b/i", "/\b(does|is|did|was)n't\b/i" ), array( 'cannot', '$1 not' ), (string) $e ); // MySQL's own words, not quotes
+    $e = preg_replace( '/^([^\'"]*)([\'"])(?:[A-Za-z0-9_$-]+\.)?([A-Za-z0-9_$-]*devdredi_[a-z_]+)\2/', '$1$3', (string) $e );
+    $e = preg_replace( '/[\'"].*$/', '?', (string) $e );
+    return mb_substr( devdredi_redact_text( (string) $e ), 0, 300, 'UTF-8' );
+}
+
 /** The one text every boundary uses. */
 function devdredi_db_guard_message()
 {
-    $err = devdredi_redact_text(devdredi_db_guard_error()); // a query text inside the error can carry a credential: redact BEFORE the cut
+    $err = devdredi_db_error_text(devdredi_db_guard_error()); // without the data in it, redacted BEFORE the cut
     if (function_exists('mb_substr')) {
         $err = mb_substr($err, 0, 160);
     } else {

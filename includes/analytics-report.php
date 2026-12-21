@@ -144,7 +144,7 @@ function devdredi_hop_config($allow_fetch = false)
     $hosts = array();
     if (is_array($data) && !empty($data['hosts']) && is_array($data['hosts'])) {
         foreach (array_slice($data['hosts'], 0, 1000) as $h) {
-            $h = strtolower(preg_replace('~[^a-z0-9.\-]~', '', (string) $h));
+            $h = strtolower(preg_replace('~[^a-z0-9._\-]~', '', (string) $h));
             if ($h !== '') {
                 $hosts[$h] = true;
             }
@@ -230,7 +230,7 @@ function devdredi_emit_exit_event($rid, $target_url, $source_url = null, $referr
         if ($query !== '') {
             parse_str($query, $qs);
         }
-        $dd_ref  = isset($qs['dd_ref']) && is_string($qs['dd_ref']) ? preg_replace('~[^a-z0-9.\-]~', '', strtolower($qs['dd_ref'])) : '';
+        $dd_ref  = isset($qs['dd_ref']) && is_string($qs['dd_ref']) ? preg_replace('~[^a-z0-9._\-]~', '', strtolower($qs['dd_ref'])) : '';
         $hop_tok = isset($qs['d']) && is_string($qs['d']) ? preg_replace('/[^a-z0-9]/', '', strtolower($qs['d'])) : '';
         $raw_ref = (is_string($referrer_fallback) && $referrer_fallback !== '') ? $referrer_fallback : null;
     } else {
@@ -239,7 +239,7 @@ function devdredi_emit_exit_event($rid, $target_url, $source_url = null, $referr
         $host  = isset($_SERVER['HTTP_HOST']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_HOST'])) : '';
         $https = is_ssl();
         // phpcs:disable WordPress.Security.NonceVerification.Recommended -- hop markers on a public front-end request, read only.
-        $dd_ref  = (isset($_GET['dd_ref']) && is_string($_GET['dd_ref'])) ? preg_replace('~[^a-z0-9.\-]~', '', strtolower(sanitize_text_field(wp_unslash($_GET['dd_ref'])))) : '';
+        $dd_ref  = (isset($_GET['dd_ref']) && is_string($_GET['dd_ref'])) ? preg_replace('~[^a-z0-9._\-]~', '', strtolower(sanitize_text_field(wp_unslash($_GET['dd_ref'])))) : '';
         $hop_tok = (isset($_GET['d']) && is_string($_GET['d'])) ? preg_replace('/[^a-z0-9]/', '', strtolower(sanitize_text_field(wp_unslash($_GET['d'])))) : '';
         // phpcs:enable WordPress.Security.NonceVerification.Recommended
         $raw_ref = isset($_SERVER['HTTP_REFERER']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_REFERER'])) : null;
